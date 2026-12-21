@@ -501,4 +501,50 @@ describe('EventMapper', () => {
       { path: 'src/uni.ts', status: 'modified', additions: 1, deletions: 1 },
     ]);
   });
+
+  it('synchronously captures board_request_help tool call, attaches #seq from result, and clears on demand', () => {
+    const mapper = new EventMapper({ rootSessionId: 's_help' });
+    mapper.handleSessionEvent('s_help', {
+      type: 'tool/call',
+      time: 1000,
+      data: {
+        callId: 'call_help_1',
+        name: 'mcp__collab_board__board_request_help',
+        arguments: JSON.stringify({
+          blocker: 'ACL Win32 5 blocked pwsh',
+          tried: 'Retried read-only and workspace-write',
+          need: 'Run tests from Boss',
+          target: '@dsh-supervisor',
+        }),
+      },
+    });
+    expect(mapper.detectedHelpRequest).toEqual({
+      blocker: 'ACL Win32 5 blocked pwsh',
+      tried: 'Retried read-only and workspace-write',
+      need: 'Run tests from Boss',
+      target: 'dsh-supervisor',
+    });
+    expect(mapper.getMembers()[0]?.status).toBe('waiting');
+
+    mapper.handleSessionEvent('s_help', {
+      type: 'tool/result',
+      time: 1100,
+      data: {
+        message: {
+          toolCallId: 'call_help_1',
+          isError: false,
+          content: [
+            {
+              type: 'text',
+              text: 'Upward help request posted (#42) for @dsh-supervisor. Control will pause.',
+            },
+          ],
+        },
+      },
+    });
+    expect(mapper.detectedHelpRequest?.seq).toBe(42);
+
+    mapper.clearDetectedHelpRequest();
+    expect(mapper.detectedHelpRequest).toBeUndefined();
+  });
 });

@@ -283,6 +283,7 @@ export interface RunIndexEntry {
   pendingQuestion?: PendingQuestion;
   pendingQuestions?: PendingQuestion[];
   pendingAssistance?: PendingAssistance;
+  lastResolvedHelpSeq?: number;
   baselineRef?: string;
 }
 

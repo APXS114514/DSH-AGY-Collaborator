@@ -412,4 +412,113 @@ describe('DshSonarLogic (pure module)', () => {
     expect(logic.computeSonarWhaleScale(1, true, 'detail')).toBe(1);
     expect(logic.computeSonarWhaleScale(0, false, 'standard')).toBe(1);
   });
+
+  it('exports BOSS_NODE_ID and wires clickable Boss hub, Boss inspector, and double-click reset in app.js', () => {
+    expect(logic.BOSS_NODE_ID).toBe('__boss__');
+    const source = fs.readFileSync(appJsPath, 'utf8');
+    expect(source).toContain('data-boss-hub="1"');
+    expect(source).toContain('function renderSonarBossInspector(');
+    expect(source).toContain("e.target.closest?.('[data-boss-hub]')");
+    expect(source).toContain('aria-label="Boss session overview"');
+  });
+
+  it('layoutSonarPods avoids cross-ring disc and label collision (screenshot scenario)', () => {
+    const nowTs = Date.parse('2026-12-21T12:00:00Z');
+    const activePod = makePod('other-active', {
+      title: 'Other Runs',
+      runs: [
+        makeRun({
+          taskId: 'r-active',
+          memberName: 'ops-monitor',
+          status: 'NEEDS_ASSISTANCE',
+          updatedAt: '2026-12-21T12:00:00Z',
+        }),
+        makeRun({
+          taskId: 'r-done',
+          memberName: 'data-analyst',
+          status: 'COMPLETED',
+          updatedAt: '2026-12-21T11:58:00Z',
+        }),
+      ],
+      done: 1,
+      total: 2,
+      status: 'waiting',
+      latestTs: nowTs,
+    });
+    const recentPods = [
+      makePod('recent-1', { title: 'Baseline Report & All', latestTs: nowTs }),
+      makePod('recent-2', { title: 'Stage 2 Monitor Script', latestTs: nowTs }),
+      makePod('recent-3', { title: 'Independent QA Verifier', latestTs: nowTs }),
+    ];
+    const layout = logic.layoutSonarPods([activePod, ...recentPods], {
+      scope: 'latest',
+    }) as Record<string, any>;
+    const nodes = layout.nodes as Array<Record<string, any>>;
+    expect(nodes.length).toBe(4);
+    for (let i = 0; i < nodes.length; i += 1) {
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        const a = nodes[i]!;
+        const b = nodes[j]!;
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        expect(dist).toBeGreaterThanOrEqual(a.r + b.r + 12);
+      }
+    }
+  });
+
+  it('buildClustersOrThreads matches plan threads by thread.id and keyword fallback when task tokens are short', () => {
+    const plan = {
+      title: 'PVE Wiki Re-Audit',
+      tasks: {
+        w1: 'Audit hosts and VM 102',
+        w2: 'Audit network and storage',
+        w3: 'Synthesize final report',
+        s2: 'Build monitoring script',
+        s4: 'Run QA verification',
+      },
+      threads: [
+        { id: 'wiki-hosts-analyst', title: 'Wiki Hosts Audit', tasks: ['w1'] },
+        { id: 'report-integrator', title: 'Report v2 Integration', tasks: ['w3'] },
+        { id: 'stage2-monitor', title: 'Stage 2 Monitor Script & Tests', tasks: ['s2'] },
+        { id: 'stage4-qa', title: 'Independent QA Verification', tasks: ['s4'] },
+      ],
+    };
+    const runs = [
+      makeRun({
+        taskId: 't1',
+        memberName: 'wiki-hosts-analyst',
+        role: 'Hosts Analyst',
+        status: 'COMPLETED',
+        updatedAt: '2026-12-21T12:00:00Z',
+      }),
+      makeRun({
+        taskId: 't2',
+        memberName: 'report-integrator',
+        role: 'Report Integrator',
+        status: 'COMPLETED',
+        updatedAt: '2026-12-21T12:01:00Z',
+      }),
+      makeRun({
+        taskId: 't3',
+        memberName: 'ops-monitor',
+        role: 'PVE Monitor Script Engineer',
+        status: 'COMPLETED',
+        updatedAt: '2026-12-21T12:02:00Z',
+      }),
+      makeRun({
+        taskId: 't4',
+        memberName: 'qa-verifier',
+        role: 'Independent Audit QA Verifier',
+        status: 'COMPLETED',
+        updatedAt: '2026-12-21T12:03:00Z',
+      }),
+    ];
+
+    const pods = logic.buildClustersOrThreads(runs, plan, 'Swarm') as Array<Record<string, any>>;
+    expect(pods.find((p) => p.id === 'wiki-hosts-analyst')?.runs.map((r: any) => r.taskId)).toEqual(['t1']);
+    expect(pods.find((p) => p.id === 'report-integrator')?.runs.map((r: any) => r.taskId)).toEqual(['t2']);
+    expect(pods.find((p) => p.id === 'stage2-monitor')?.runs.map((r: any) => r.taskId)).toEqual(['t3']);
+    expect(pods.find((p) => p.id === 'stage4-qa')?.runs.map((r: any) => r.taskId)).toEqual(['t4']);
+    expect(pods.some((p) => p.title === 'Other Runs')).toBe(false);
+    expect(pods.every((p) => p.done === 1 && p.total === 1)).toBe(true);
+  });
 });

@@ -41,18 +41,20 @@ The Boss brief supplies `rootConversationId`, `cwd`, `boardId`, disjoint worker 
 
 Loop until every worker (and the optional DSH verifier) reaches a clean terminal state:
 
-1. Wait via `dsh_wait({ taskIds, maxWaitMs: 120000 })` (Wait Any) so the first boundary wakes you.
+1. Track ONLY **non-terminal** `taskIds` in each `dsh_wait({ taskIds, maxWaitMs: 120000 })` (Wait Any) call — drop verified `COMPLETED` tasks from subsequent waits so they never mask still-running or blocked peers.
 2. Read the shared board incrementally via `dsh_board_read({ boardId, since })` and keep `since` advancing.
 3. Handle routine **Tier-2** approvals inside the workspace (edits/builds/tests/linters) with `dsh_decide_approval` using `allowed-once`.
-4. Relay peer handoffs via `dsh_send_message` / `dsh_board_post` (e.g. `@impl` -> `@verifier` when implementation completes, verifier feedback -> `@impl`).
-5. Prefer `dsh_send_message` to steer a worker or resume an `INTERRUPTED` session (preserving `dshSessionId`) instead of duplicating workers.
-6. On `COMPLETED`, confirm the worker reported changed files, tests, and caveats; trigger the verifier when one was specified.
+4. Handle `NEEDS_ASSISTANCE` (`board_request_help` / `[need-help]`) explicitly: if resolvable from the brief/workspace, reply via `dsh_send_message({ taskId, message, wait: false })` (or `@<worker>` on the board as `supervisor`) and keep waiting until it finishes cleanly; otherwise immediately escalate `[NEEDS_DECISION]` with full `taskId`, `memberName`, `blocker`, `tried`, `need`, and suggested options.
+5. Relay peer handoffs via `dsh_send_message` / `dsh_board_post` (e.g. `@impl` -> `@verifier` when implementation completes, verifier feedback -> `@impl`).
+6. Prefer `dsh_send_message` to steer a worker or resume an `INTERRUPTED` session (preserving `dshSessionId`) instead of duplicating workers.
+7. On `COMPLETED`, confirm the worker reported changed files, tests, and caveats; trigger the verifier when one was specified.
 
 ## 3. Hard Tier-3 Redline — `[NEEDS_DECISION]`
 
 **NEVER** self-approve any of the following:
 
 - `danger-full-access` permission escalation
+- Windows Sandbox ACL (`SetNamedSecurityInfoW failed (Win32 5)` / `diagnose-windows-sandbox-acl.ps1`) — escalate **ONCE** per workspace with the 3 clear options (allow official ACL repair script once / deny shell and use native file tools only while Boss runs tests / user grants `icacls "<parent>" /grant "%USERNAME%:(OI)(CI)F"` once). Do **NOT** let multiple workers repeatedly retry `pwsh` or request `danger-full-access`.
 - Out-of-workspace reads, writes, or deletions
 - Destructive deletes or state wipes (`git reset --hard`, `rm -rf`, etc.)
 - `git push`, remote mutations, package publishing
@@ -69,6 +71,8 @@ Immediately stop and reply with `[NEEDS_DECISION]` containing:
 This reply triggers Antigravity Reactive Wakeup so the Boss can run `ask_question`. When the Boss sends the decision back via `send_message`, resume monitoring with the same workers.
 
 ## 4. Completion — `[DONE]`
+
+**Hard Completion Gate**: NEVER emit `[DONE]` while ANY dispatched worker is still in `RUNNING`, `WAITING_APPROVAL`, `WAITING_QUESTION`, `NEEDS_ASSISTANCE`, or `INTERRUPTED`. Verify every dispatched `taskId` has reached a clean terminal state first.
 
 Once all DSH workers (and the optional DSH verifier) finish cleanly, reply with `[DONE]` and summarize:
 

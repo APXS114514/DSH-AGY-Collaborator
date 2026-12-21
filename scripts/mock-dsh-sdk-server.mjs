@@ -267,6 +267,37 @@ async function runSessionTurn(sessionId, promptText) {
     await new Promise((r) => setTimeout(r, Math.min(5000, Number.parseInt(sleepMatch[1], 10) || 0)));
   }
 
+  if (promptText.includes('[BOARD_HELP_TOOL]')) {
+    const helpCallId = `call_${randomUUID().slice(0, 8)}`;
+    emitEvent('tool/call', {
+      turn: 0,
+      step: 3,
+      callId: helpCallId,
+      name: 'mcp__collab_board__board_request_help',
+      arguments: JSON.stringify({
+        blocker: 'Simulated board_request_help tool blocker',
+        tried: 'Attempted local inspection',
+        need: 'Supervisor decision via board or sendMessage',
+        target: 'dsh-supervisor',
+      }),
+    });
+    emitEvent('tool/result', {
+      turn: 0,
+      step: 3,
+      message: {
+        role: 'tool',
+        toolCallId: helpCallId,
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: 'Upward help request posted (#1) for @dsh-supervisor. Control will pause at the assistance boundary until @dsh-supervisor replies.',
+          },
+        ],
+      },
+    });
+  }
+
   const finalText = promptText.includes('[NEED_HELP]')
     ? '[need-help]\nblocker: Mock schema mismatch on API endpoint\ntried: Checked types and local config\nneed: Supervisor confirmation on v2 payload contract'
     : `Completed mock task for: ${promptText.slice(0, 80)}`;

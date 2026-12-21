@@ -49,7 +49,11 @@ import {
   type TimelineEvent,
   type WorkspaceMode,
 } from '@agy-dsh-collab/shared';
-import { ApprovalGateQueue, evaluateApprovalPolicy } from './approval-gate.js';
+import {
+  ApprovalGateQueue,
+  evaluateApprovalPolicy,
+  isWindowsSandboxAclApproval,
+} from './approval-gate.js';
 import { BoardWatcher } from './board-watcher.js';
 import { performManualCleanup } from './cleanup.js';
 import { ConversationResolver } from './conversation-resolver.js';
@@ -195,9 +199,38 @@ interface ActiveTaskRuntime {
   toolArgsByCallId: Map<string, Record<string, unknown>>;
   persistChain: Promise<void>;
   finished: boolean;
+  turnEpoch: number;
 }
 
 const TERMINAL_STATUSES = new Set<RunStatus>(['COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
+
+function boundaryStatusPriority(status: RunStatus): number {
+  switch (status) {
+    case 'WAITING_APPROVAL':
+      return 0;
+    case 'WAITING_QUESTION':
+      return 1;
+    case 'NEEDS_ASSISTANCE':
+      return 2;
+    case 'INTERRUPTED':
+      return 3;
+    case 'FAILED':
+      return 4;
+    case 'CANCELLED':
+      return 5;
+    case 'COMPLETED':
+      return 6;
+    case 'RUNNING':
+    default:
+      return 99;
+  }
+}
+
+const WINDOWS_ACL_TEXT_RE =
+  /SetNamedSecurityInfoW|windows-acl|Win32\s*5|diagnose-windows-sandbox-acl/i;
+
+const WINDOWS_ACL_HINT_LINE =
+  'HINT (Windows Sandbox ACL / Win32 5): DSH workspace-write requires NTFS WRITE_OWNER (Full Control) on cwd. Tier-3 options: (1) allow official diagnose-windows-sandbox-acl.ps1 once; (2) deny shell & use native file tools only while Boss runs tests; (3) user runs `icacls "<parent>" /grant "%USERNAME%:(OI)(CI)F"` once. Do NOT repeatedly retry pwsh or self-escalate danger-full-access.';
 
 function deriveTitle(prompt: string): string {
   const firstLine = prompt.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? 'DSH Task';
@@ -291,6 +324,9 @@ export function formatStatusCard(entry: RunIndexEntry): string {
       `ACTION REQUIRED (approval${queued > 0 ? ` +${queued} queued` : ''}): requestId=${a.requestId} tool=${a.toolName}${a.command ? ` cmd=${clipText(a.command, 120)}` : ''}`,
     );
     if (a.reason) lines.push(`reason: ${clipText(a.reason, 180)}`);
+    if (isWindowsSandboxAclApproval(a)) {
+      lines.push(WINDOWS_ACL_HINT_LINE);
+    }
     lines.push(
       'Next: review against SKILL policy (escalate via ask_question if risky/outside-cwd) then call dsh_decide_approval.',
     );
@@ -305,6 +341,9 @@ export function formatStatusCard(entry: RunIndexEntry): string {
     lines.push(
       `NEEDS ASSISTANCE${h.seq ? ` (board #${h.seq})` : ''}: blocker=${clipText(h.blocker, 140)} | need=${clipText(h.need, 140)}`,
     );
+    if (WINDOWS_ACL_TEXT_RE.test(`${h.blocker} ${h.need}`)) {
+      lines.push(WINDOWS_ACL_HINT_LINE);
+    }
     lines.push('Next: resolve or answer directly/via Antigravity tools, then call dsh_send_message to resume this worker.');
   } else if (entry.status === 'INTERRUPTED') {
     lines.push(`INTERRUPTED: ${clipText(entry.error || 'Host exited while running.', 200)}`);
@@ -325,6 +364,21 @@ export function formatWaitAnyCard(result: WaitAnyResult): string {
     for (const o of result.others.slice(0, 8)) {
       const label = o.memberName ? `@${o.memberName}` : o.taskId;
       lines.push(`- ${label} (${o.taskId}): status=${o.status} | duration=${formatDurationShort(o.durationMs)}`);
+      if (o.status === 'WAITING_APPROVAL' && o.pendingApproval) {
+        const a = o.pendingApproval;
+        lines.push(
+          `  ACTION REQUIRED (approval): requestId=${a.requestId} tool=${a.toolName}${a.command ? ` cmd=${clipText(a.command, 100)}` : ''}`,
+        );
+      } else if (o.status === 'WAITING_QUESTION' && o.pendingQuestion) {
+        const q = o.pendingQuestion;
+        const preview = q.questions.map((item) => `[${item.id}] ${clipText(item.question, 80)}`).join(' | ');
+        lines.push(`  ACTION REQUIRED (question): requestId=${q.requestId} questions=${preview}`);
+      } else if (o.status === 'NEEDS_ASSISTANCE' && o.pendingAssistance) {
+        const h = o.pendingAssistance;
+        lines.push(
+          `  ACTION REQUIRED (needs-assistance${h.seq ? ` #${h.seq}` : ''}): blocker=${clipText(h.blocker, 120)} | need=${clipText(h.need, 120)}`,
+        );
+      }
     }
     if (result.others.length > 8) {
       lines.push(`... +${result.others.length - 8} more`);
@@ -860,6 +914,7 @@ export class TaskManager {
       toolArgsByCallId: new Map(),
       persistChain: Promise.resolve(),
       finished: false,
+      turnEpoch: 0,
     };
 
     const client = this.attachClient(
@@ -1039,6 +1094,20 @@ export class TaskManager {
 
     const runtime = this.active.get(taskId);
     if (runtime) {
+      if (
+        assistance.seq !== undefined &&
+        runtime.entry.lastResolvedHelpSeq !== undefined &&
+        assistance.seq <= runtime.entry.lastResolvedHelpSeq
+      ) {
+        return structuredClone(runtime.entry);
+      }
+      if (
+        runtime.entry.pendingAssistance &&
+        assistance.seq !== undefined &&
+        runtime.entry.pendingAssistance.seq === assistance.seq
+      ) {
+        return structuredClone(runtime.entry);
+      }
       runtime.entry.pendingAssistance = req;
       runtime.entry.status = 'NEEDS_ASSISTANCE';
       runtime.mapper.setRootStatus('waiting', `Needs assistance: ${clipText(req.blocker, 56)}`);
@@ -1078,10 +1147,42 @@ export class TaskManager {
 
     const stored = getRunEntry(taskId, this.collabHome);
     if (!stored) throw new Error(`Unknown taskId: ${taskId}`);
+    if (stored.status === 'CANCELLED') return stored;
+    if (
+      assistance.seq !== undefined &&
+      stored.lastResolvedHelpSeq !== undefined &&
+      assistance.seq <= stored.lastResolvedHelpSeq
+    ) {
+      return stored;
+    }
+    if (
+      stored.pendingAssistance &&
+      assistance.seq !== undefined &&
+      stored.pendingAssistance.seq === assistance.seq
+    ) {
+      return stored;
+    }
     stored.pendingAssistance = req;
     stored.status = 'NEEDS_ASSISTANCE';
     stored.updatedAt = new Date().toISOString();
     await upsertRunEntry(stored, this.collabHome);
+    if (stored.boardId) {
+      upsertBoardMember(
+        stored.boardId,
+        {
+          name: stored.memberName || 'dsh-lead',
+          kind: 'dsh',
+          role: stored.role,
+          channel: stored.boardChannel || 'main',
+          taskId,
+          dshSessionId: stored.dshSessionId,
+          supervisor: stored.supervisor,
+          status: 'needs_assistance',
+        },
+        this.collabHome,
+      );
+    }
+    notifyCollabChange(this.collabHome, 'runs');
     return stored;
   }
 
@@ -1117,6 +1218,7 @@ export class TaskManager {
       throw new Error('Specify a valid taskId or sessionId to message a DSH member.');
     }
 
+    let fallthroughResolvedHelpSeq: number | undefined;
     const activeRt = this.active.get(targetTaskId);
     if (activeRt && !activeRt.finished) {
       if (
@@ -1127,7 +1229,18 @@ export class TaskManager {
           'Cannot switch model or reasoningEffort while a DSH session is actively running. Wait for completion/idle first, or dispatch a new task.',
         );
       }
+      const resolvedSeq =
+        activeRt.entry.pendingAssistance?.seq ?? activeRt.mapper.detectedHelpRequest?.seq;
+      if (resolvedSeq !== undefined) {
+        fallthroughResolvedHelpSeq = Math.max(
+          activeRt.entry.lastResolvedHelpSeq ?? 0,
+          resolvedSeq,
+        );
+        activeRt.entry.lastResolvedHelpSeq = fallthroughResolvedHelpSeq;
+      }
       activeRt.entry.pendingAssistance = undefined;
+      activeRt.mapper.clearDetectedHelpRequest();
+      activeRt.turnEpoch += 1;
       if (activeRt.entry.status === 'NEEDS_ASSISTANCE') {
         activeRt.entry.status = 'RUNNING';
       }
@@ -1171,16 +1284,29 @@ export class TaskManager {
         await upsertRunEntry(structuredClone(activeRt.entry), this.collabHome);
       });
 
-      if (input.message.trim().startsWith('/')) {
-        await activeRt.client.query(activeRt.entry.dshSessionId, input.message);
-      } else {
-        await activeRt.client.prompt(activeRt.entry.dshSessionId, input.message);
+      let sentLive = false;
+      try {
+        if (input.message.trim().startsWith('/')) {
+          await activeRt.client.query(activeRt.entry.dshSessionId, input.message);
+        } else {
+          await activeRt.client.prompt(activeRt.entry.dshSessionId, input.message);
+        }
+        sentLive = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/transport is closed|closed|exited/i.test(msg)) {
+          this.active.delete(targetTaskId);
+        } else {
+          throw err;
+        }
       }
 
-      if (input.wait === false) {
-        return structuredClone(activeRt.entry);
+      if (sentLive) {
+        if (input.wait === false) {
+          return structuredClone(activeRt.entry);
+        }
+        return this.waitForBoundary(activeRt.taskId, input.maxWaitMs);
       }
-      return this.waitForBoundary(activeRt.taskId, input.maxWaitMs);
     }
 
     const existing = getRunEntry(targetTaskId, this.collabHome);
@@ -1261,6 +1387,11 @@ export class TaskManager {
     });
     mapper.setRootStatus('running', `Continuing: ${clipText(input.message, 56)}`);
 
+    const prevSeq = existing.pendingAssistance?.seq;
+    const lastResolvedHelpSeq =
+      Math.max(existing.lastResolvedHelpSeq ?? 0, prevSeq ?? 0, fallthroughResolvedHelpSeq ?? 0) ||
+      undefined;
+
     const resumedEntry: RunIndexEntry = {
       ...structuredClone(existing),
       provider: targetProvider,
@@ -1276,6 +1407,7 @@ export class TaskManager {
       pendingQuestion: undefined,
       pendingQuestions: undefined,
       pendingAssistance: undefined,
+      ...(lastResolvedHelpSeq !== undefined ? { lastResolvedHelpSeq } : {}),
       members: mapper.getMembers(),
     };
 
@@ -1292,6 +1424,7 @@ export class TaskManager {
       toolArgsByCallId: new Map(),
       persistChain: Promise.resolve(),
       finished: false,
+      turnEpoch: 0,
     };
 
     const client = this.attachClient(
@@ -1386,13 +1519,36 @@ export class TaskManager {
 
   private async driveWaitLoop(runtime: ActiveTaskRuntime): Promise<void> {
     try {
-      await runtime.client.wait(runtime.entry.dshSessionId);
-      await runtime.persistChain;
-      if (!runtime.finished && runtime.entry.status !== 'CANCELLED') {
+      while (true) {
+        const epochBefore = runtime.turnEpoch;
+        await runtime.client.wait(runtime.entry.dshSessionId);
+        await runtime.persistChain;
+        if (runtime.finished || runtime.entry.status === 'CANCELLED') {
+          break;
+        }
+        if (runtime.turnEpoch !== epochBefore) {
+          continue;
+        }
+
+        if (runtime.entry.boardId) {
+          await this.boardWatcher.scanBoard(runtime.entry.boardId).catch(() => undefined);
+          await runtime.persistChain;
+          if (runtime.finished || (runtime.entry.status as RunStatus) === 'CANCELLED') {
+            break;
+          }
+          if (runtime.turnEpoch !== epochBefore) {
+            continue;
+          }
+        }
+
         if (!runtime.entry.pendingAssistance && runtime.mapper.detectedHelpRequest) {
+          const detected = runtime.mapper.detectedHelpRequest;
           await this.raiseAssistance(runtime.taskId, {
-            ...runtime.mapper.detectedHelpRequest,
-            target: runtime.entry.supervisor || 'boss',
+            blocker: detected.blocker,
+            tried: detected.tried,
+            need: detected.need,
+            target: detected.target || runtime.entry.supervisor || 'boss',
+            ...(detected.seq !== undefined ? { seq: detected.seq } : {}),
           });
         }
 
@@ -1402,6 +1558,22 @@ export class TaskManager {
           runtime.entry.summary = runtime.mapper.lastAssistantText || runtime.entry.pendingAssistance.blocker;
           runtime.mapper.setRootStatus('waiting', `Needs assistance: ${clipText(runtime.entry.pendingAssistance.blocker, 56)}`);
           await this.refreshFinalArtifacts(runtime);
+          if (runtime.entry.boardId) {
+            upsertBoardMember(
+              runtime.entry.boardId,
+              {
+                name: runtime.entry.memberName || 'dsh-lead',
+                kind: 'dsh',
+                role: runtime.entry.role,
+                channel: runtime.entry.boardChannel || 'main',
+                taskId: runtime.taskId,
+                dshSessionId: runtime.entry.dshSessionId,
+                supervisor: runtime.entry.supervisor,
+                status: 'needs_assistance',
+              },
+              this.collabHome,
+            );
+          }
           await upsertRunEntry(structuredClone(runtime.entry), this.collabHome);
           this.notifyBoundary(runtime);
           return;
@@ -1441,6 +1613,7 @@ export class TaskManager {
         }
         await upsertRunEntry(structuredClone(runtime.entry), this.collabHome);
         this.notifyBoundary(runtime);
+        break;
       }
     } catch (err) {
       await runtime.persistChain;
@@ -1577,7 +1750,10 @@ export class TaskManager {
     };
 
     const initialEntries = uniqueIds.map(readCurrent);
-    const alreadyStopped = initialEntries.find((e) => e.status !== 'RUNNING');
+    const stoppedEntries = initialEntries
+      .filter((e) => e.status !== 'RUNNING')
+      .sort((a, b) => boundaryStatusPriority(a.status) - boundaryStatusPriority(b.status));
+    const alreadyStopped = stoppedEntries[0];
     if (alreadyStopped) {
       return {
         triggered: alreadyStopped,
@@ -1629,7 +1805,16 @@ export class TaskManager {
       uniqueIds.map((id) => this.active.get(id)?.persistChain.catch(() => undefined) ?? Promise.resolve()),
     );
     const finalEntries = uniqueIds.map(readCurrent);
-    const triggered = finalEntries.find((e) => e.taskId === triggeredId) ?? finalEntries[0]!;
+    let triggered = finalEntries.find((e) => e.taskId === triggeredId) ?? finalEntries[0]!;
+    const highestActionable = finalEntries
+      .filter((e) => boundaryStatusPriority(e.status) < 3)
+      .sort((a, b) => boundaryStatusPriority(a.status) - boundaryStatusPriority(b.status))[0];
+    if (
+      highestActionable &&
+      boundaryStatusPriority(highestActionable.status) < boundaryStatusPriority(triggered.status)
+    ) {
+      triggered = highestActionable;
+    }
     return {
       triggered,
       others: finalEntries.filter((e) => e.taskId !== triggered.taskId),

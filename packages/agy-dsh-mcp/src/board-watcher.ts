@@ -39,6 +39,7 @@ export class BoardWatcher {
   private readonly watchers = new Map<string, fs.FSWatcher>();
   private readonly timers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly scanning = new Set<string>();
+  private readonly scanPromises = new Map<string, Promise<void>>();
   private readonly rescanNeeded = new Set<string>();
   private readonly handledHelpSeqs = new Set<string>();
   private readonly emitter = new EventEmitter();
@@ -85,54 +86,68 @@ export class BoardWatcher {
     if (!cleanId) return;
     if (this.scanning.has(cleanId)) {
       this.rescanNeeded.add(cleanId);
+      const activeScan = this.scanPromises.get(cleanId);
+      if (activeScan) {
+        await activeScan.catch(() => undefined);
+      }
       return;
     }
 
     this.scanning.add(cleanId);
-    try {
-      const roster = readBoardRoster(cleanId, this.collabHome);
-      const members = Object.values(roster.members);
-      const dshMembers = members.filter((m) => m.kind === 'dsh' && Boolean(m.taskId));
-      const minCursor =
-        dshMembers.length > 0 ? Math.min(...dshMembers.map((m) => m.deliveredSeq || 0)) : 0;
+    const runPromise = (async () => {
+      try {
+        const roster = readBoardRoster(cleanId, this.collabHome);
+        const members = Object.values(roster.members);
+        const dshMembers = members.filter((m) => m.kind === 'dsh' && Boolean(m.taskId));
+        const minCursor =
+          dshMembers.length > 0 ? Math.min(...dshMembers.map((m) => m.deliveredSeq || 0)) : 0;
 
-      const messages = readBoardMessages(cleanId, { since: minCursor, limit: 100 }, this.collabHome);
-      for (const msg of messages) {
-        if (msg.kind === 'help' && msg.authorKind === 'dsh') {
-          const key = `${cleanId}:${msg.seq}`;
-          if (!this.handledHelpSeqs.has(key)) {
-            this.handledHelpSeqs.add(key);
-            const authorMember = roster.members[msg.author];
-            await this.onHelpSignal(authorMember, msg).catch(() => undefined);
+        const messages = readBoardMessages(cleanId, { since: minCursor, limit: 100 }, this.collabHome);
+        for (const msg of messages) {
+          if (msg.kind === 'help' && msg.authorKind === 'dsh') {
+            const key = `${cleanId}:${msg.seq}`;
+            if (!this.handledHelpSeqs.has(key)) {
+              this.handledHelpSeqs.add(key);
+              const authorMember = roster.members[msg.author];
+              await this.onHelpSignal(authorMember, msg).catch(() => undefined);
+            }
           }
+
+          for (const member of dshMembers) {
+            if (msg.seq <= (member.deliveredSeq || 0)) continue;
+            if (msg.author === member.name) continue;
+            if (member.status === 'interrupted') continue;
+
+            const isAuthorityReply = msg.authorKind === 'boss' || msg.authorKind === 'supervisor';
+            if (member.status === 'needs_assistance' && !isAuthorityReply) continue;
+
+            const matched =
+              member.status === 'needs_assistance'
+                ? msg.mentions.includes(`@${member.name}`)
+                : msg.mentions.includes('@all') ||
+                  msg.mentions.includes(`@${member.name}`) ||
+                  msg.mentions.includes(`@#${member.channel}`);
+            if (!matched) continue;
+
+            const claimed = advanceMemberDeliveredSeq(cleanId, member.name, msg.seq, this.collabHome);
+            if (!claimed) continue;
+            member.deliveredSeq = msg.seq;
+            await this.onWakeDshMember(member, msg).catch(() => undefined);
+          }
+
+          this.emitter.emit(`msg:${cleanId}`, msg);
         }
-
-        for (const member of dshMembers) {
-          if (msg.seq <= (member.deliveredSeq || 0)) continue;
-          if (msg.author === member.name) continue;
-          if (member.status === 'needs_assistance' || member.status === 'interrupted') continue;
-
-          const matched =
-            msg.mentions.includes('@all') ||
-            msg.mentions.includes(`@${member.name}`) ||
-            msg.mentions.includes(`@#${member.channel}`);
-          if (!matched) continue;
-
-          const claimed = advanceMemberDeliveredSeq(cleanId, member.name, msg.seq, this.collabHome);
-          if (!claimed) continue;
-          member.deliveredSeq = msg.seq;
-          await this.onWakeDshMember(member, msg).catch(() => undefined);
+      } finally {
+        this.scanning.delete(cleanId);
+        this.scanPromises.delete(cleanId);
+        if (this.rescanNeeded.has(cleanId)) {
+          this.rescanNeeded.delete(cleanId);
+          queueMicrotask(() => void this.scanBoard(cleanId));
         }
-
-        this.emitter.emit(`msg:${cleanId}`, msg);
       }
-    } finally {
-      this.scanning.delete(cleanId);
-      if (this.rescanNeeded.has(cleanId)) {
-        this.rescanNeeded.delete(cleanId);
-        queueMicrotask(() => void this.scanBoard(cleanId));
-      }
-    }
+    })();
+    this.scanPromises.set(cleanId, runPromise);
+    await runPromise;
   }
 
   /**

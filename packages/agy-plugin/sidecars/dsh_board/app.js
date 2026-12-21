@@ -26,6 +26,7 @@ const DshSonarLogic = (() => {
   const SONAR_RINGS = { active: 128, recent: 188, archive: 248 };
   const DIAL_R = 290;
   const BOSS_R = 52;
+  const BOSS_NODE_ID = '__boss__';
   const POD_RADII = { active: 44, recent: 42, archive: 38 };
   const OVERFLOW_R = 28;
   const WAVE_GAP_MS = 15 * 60 * 1000;
@@ -123,6 +124,99 @@ const DshSonarLogic = (() => {
     return 'waiting';
   }
 
+  const PLAN_STOPWORDS = new Set([
+    'the', 'and', 'for', 'with', 'stage', 'phase', 'plan', 'task', 'tasks',
+    'run', 'runs', 'report', 'work', 'all', 'new', 'fix', 'update', 'other',
+  ]);
+
+  function extractPlanKeywords(raw) {
+    const tokens = String(raw ?? '')
+      .toLowerCase()
+      .split(/[^a-z0-9\u4e00-\u9fff]+/i)
+      .filter((t) => t.length >= 3 && !PLAN_STOPWORDS.has(t));
+    return [...new Set(tokens)];
+  }
+
+  function stemToken(tok) {
+    const t = String(tok ?? '').toLowerCase();
+    if (t.startsWith('verif')) return 'verif';
+    if (t.startsWith('analy')) return 'analy';
+    if (t.startsWith('integrat')) return 'integrat';
+    if (t.startsWith('monitor')) return 'monitor';
+    return t;
+  }
+
+  function findRunsForPlanThread(thread, planTasks, pool, opts = {}) {
+    const source = Array.isArray(pool) ? pool : [];
+    const tasksMap =
+      planTasks && typeof planTasks === 'object' && !Array.isArray(planTasks) ? planTasks : {};
+    const taskTokens = Array.isArray(thread?.tasks) ? thread.tasks : [];
+    const hits = new Map();
+    const addHit = (r) => {
+      if (!r) return;
+      const key = r.taskId || `${r.memberName || ''}:${runTimestampMs(r)}`;
+      if (!hits.has(key)) hits.set(key, r);
+    };
+
+    // Pass 1: direct/strong match against thread.tasks and thread.id
+    for (const token of taskTokens) {
+      const desc = typeof tasksMap[token] === 'string' ? tasksMap[token] : '';
+      for (const r of findRunsForThreadToken(token, desc, source)) addHit(r);
+    }
+    const threadId = String(thread?.id ?? '').trim();
+    if (threadId) {
+      for (const r of findRunsForThreadToken(threadId, '', source)) addHit(r);
+    }
+    if (hits.size > 0 || !opts.allowKeywordFallback) {
+      return [...hits.values()];
+    }
+
+    // Pass 2: fallback keyword matching only when Pass 1 produced zero hits
+    const threadTextRaw = [thread?.id, thread?.title, thread?.goal].filter(Boolean).join(' ').toLowerCase();
+    const threadRawTokens = threadTextRaw
+      .split(/[^a-z0-9\u4e00-\u9fff]+/i)
+      .filter(Boolean);
+    const threadStems = new Set(threadRawTokens.map(stemToken));
+    const threadKeywords = extractPlanKeywords(threadTextRaw);
+    const threadKeywordStems = new Set(threadKeywords.map(stemToken));
+
+    for (const r of source) {
+      if (!r) continue;
+      const nameParts = String(r.memberName || '')
+        .toLowerCase()
+        .replace(/^@+/, '')
+        .split(/[-_\s]+/)
+        .filter((t) => t.length >= 2);
+      const matchedNameStems = new Set();
+      for (const part of nameParts) {
+        const st = stemToken(part);
+        if (threadStems.has(st) || (part.length >= 3 && threadTextRaw.includes(part))) {
+          matchedNameStems.add(st);
+        }
+      }
+      if (matchedNameStems.size >= 2) {
+        addHit(r);
+        continue;
+      }
+      const runProbe = `${r.memberName || ''} ${r.role || ''} ${r.title || ''}`.toLowerCase();
+      const runStems = new Set(
+        runProbe
+          .split(/[^a-z0-9\u4e00-\u9fff]+/i)
+          .filter(Boolean)
+          .map(stemToken),
+      );
+      let kwMatches = 0;
+      for (const kw of threadKeywordStems) {
+        if (runStems.has(kw) || (kw.length >= 4 && runProbe.includes(kw))) {
+          kwMatches += 1;
+          if (kwMatches >= 2) break;
+        }
+      }
+      if (kwMatches >= 2) addHit(r);
+    }
+    return [...hits.values()];
+  }
+
   function findRunsForThreadToken(token, desc, pool) {
     const key = String(token ?? '').trim().toLowerCase();
     const descLower = String(desc ?? '').trim().toLowerCase();
@@ -200,15 +294,29 @@ const DshSonarLogic = (() => {
       const planTasks =
         plan.tasks && typeof plan.tasks === 'object' && !Array.isArray(plan.tasks) ? plan.tasks : {};
       const seenPlan = new Set();
+      const threadHits = [];
       for (const thread of plan.threads) {
-        const tokens = Array.isArray(thread?.tasks) ? thread.tasks : [];
-        for (const token of tokens) {
-          const desc = typeof planTasks[token] === 'string' ? planTasks[token] : '';
-          const matches = findRunsForThreadToken(token, desc, source);
-          for (const r of matches) {
-            if (!r) continue;
-            const key = r.taskId || `${r.memberName || ''}:${runTimestampMs(r)}`;
-            if (seenPlan.has(key)) continue;
+        const matches = findRunsForPlanThread(thread, planTasks, source, { allowKeywordFallback: false });
+        threadHits.push({ thread, matches });
+        for (const r of matches) {
+          if (!r) continue;
+          const key = r.taskId || `${r.memberName || ''}:${runTimestampMs(r)}`;
+          if (!seenPlan.has(key)) {
+            seenPlan.add(key);
+            addRun(r);
+          }
+        }
+      }
+      const unmatched = source.filter((r) => {
+        if (!r) return false;
+        const key = r.taskId || `${r.memberName || ''}:${runTimestampMs(r)}`;
+        return !seenPlan.has(key);
+      });
+      for (const { thread, matches } of threadHits) {
+        if (matches.length > 0) continue;
+        for (const r of findRunsForPlanThread(thread, planTasks, unmatched, { allowKeywordFallback: true })) {
+          const key = r.taskId || `${r.memberName || ''}:${runTimestampMs(r)}`;
+          if (!seenPlan.has(key)) {
             seenPlan.add(key);
             addRun(r);
           }
@@ -473,10 +581,10 @@ const DshSonarLogic = (() => {
     if (threads.length > 0) {
       const clusters = [];
       const matchedRunIds = new Set();
-      threads.forEach((thread, tIdx) => {
+      const threadMatchedRuns = threads.map((thread) => {
         const taskTokens = Array.isArray(thread?.tasks) ? thread.tasks : [];
         const matchedByKey = new Map();
-        let done = 0;
+        const doneKeys = new Set();
         for (const token of taskTokens) {
           const desc = typeof planTasks[token] === 'string' ? planTasks[token] : '';
           const matches = findRunsForThreadToken(token, desc, source);
@@ -489,9 +597,43 @@ const DshSonarLogic = (() => {
             matchedByKey.set(key, pickBetterRun(matchedByKey.get(key), r));
             if (r.taskId) matchedRunIds.add(r.taskId);
           }
-          if (best && statusUpper(best.status) === 'COMPLETED') done += 1;
+          if (best && statusUpper(best.status) === 'COMPLETED') doneKeys.add(token);
         }
+        if (matchedByKey.size === 0) {
+          const idMatches = findRunsForPlanThread(thread, planTasks, source, {
+            allowKeywordFallback: false,
+          });
+          for (const r of idMatches) {
+            if (!r) continue;
+            const runName = String(r.memberName || '').trim().replace(/^@+/, '');
+            const key = runName ? `m:${runName.toLowerCase()}` : `t:${r.taskId}`;
+            matchedByKey.set(key, pickBetterRun(matchedByKey.get(key), r));
+            if (r.taskId) matchedRunIds.add(r.taskId);
+          }
+        }
+        return { thread, taskTokens, matchedByKey, doneKeys };
+      });
+      // Pass 2: keyword fallback only for threads still empty, searching unmatched runs
+      for (const entry of threadMatchedRuns) {
+        if (entry.matchedByKey.size > 0) continue;
+        const unmatchedPool = source.filter((r) => r && !matchedRunIds.has(r.taskId));
+        const fallbackMatches = findRunsForPlanThread(entry.thread, planTasks, unmatchedPool, {
+          allowKeywordFallback: true,
+        });
+        for (const r of fallbackMatches) {
+          if (!r) continue;
+          const runName = String(r.memberName || '').trim().replace(/^@+/, '');
+          const key = runName ? `m:${runName.toLowerCase()}` : `t:${r.taskId}`;
+          entry.matchedByKey.set(key, pickBetterRun(entry.matchedByKey.get(key), r));
+          if (r.taskId) matchedRunIds.add(r.taskId);
+        }
+      }
+      threadMatchedRuns.forEach(({ thread, taskTokens, matchedByKey, doneKeys }, tIdx) => {
         const clusterRuns = [...matchedByKey.values()];
+        const computedDone =
+          doneKeys.size > 0
+            ? doneKeys.size
+            : clusterRuns.filter((r) => statusUpper(r?.status) === 'COMPLETED').length;
         const total = Math.max(taskTokens.length, clusterRuns.length);
         clusters.push(
           makePod({
@@ -499,7 +641,7 @@ const DshSonarLogic = (() => {
             title: thread.title || thread.id || `Thread ${tIdx + 1}`,
             goal: thread.goal || '',
             runs: clusterRuns,
-            done: Math.min(done, total),
+            done: Math.min(computedDone, total),
             total,
             kind: 'plan',
           }),
@@ -803,17 +945,100 @@ const DshSonarLogic = (() => {
       return list.slice();
     };
 
+    function ringAnglesForCount(baseDeg, count) {
+      if (count === 1) return [baseDeg];
+      if (count === 2) return [baseDeg, baseDeg + 180];
+      return Array.from({ length: count }, (_, i) => baseDeg + (i * 360) / count);
+    }
+
+    function boxesOverlap(a, b) {
+      return a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+    }
+
+    function circleOverlapsBox(cx, cy, cr, box) {
+      const nearestX = Math.max(box.x1, Math.min(cx, box.x2));
+      const nearestY = Math.max(box.y1, Math.min(cy, box.y2));
+      return Math.hypot(cx - nearestX, cy - nearestY) < cr;
+    }
+
+    function pickNonCollidingBaseAngle(ring, count, entries, placedNodes) {
+      const defaultBase = RING_BASE_ANGLES[ring];
+      if (!placedNodes.length || count <= 0) return defaultBase;
+      const ringRadius = SONAR_RINGS[ring];
+      const halfSpan = Math.round(360 / Math.max(count, 1) / 2);
+      const deltas = [0];
+      for (let step = 3; step <= halfSpan; step += 3) {
+        deltas.push(step, -step);
+      }
+
+      const scoreBase = (baseDeg) => {
+        const angles = ringAnglesForCount(baseDeg, count);
+        if (count === 2) {
+          for (const deg of angles) {
+            const rad = (deg * Math.PI) / 180;
+            if (Math.abs(Math.cos(rad)) < 0.38) return -1e9;
+          }
+        }
+        let minScore = Infinity;
+        for (let i = 0; i < count; i += 1) {
+          const pod = entries[i];
+          const r = pod.isOverflow ? OVERFLOW_R : POD_RADII[ring];
+          const rad = (angles[i] * Math.PI) / 180;
+          const x = ringRadius * Math.cos(rad);
+          const y = ringRadius * Math.sin(rad);
+          const pillA = pod.isOverflow
+            ? null
+            : { x1: x - 48, x2: x + 48, y1: y + r - 12, y2: y + r + 5 };
+          for (const q of placedNodes) {
+            let clearance = Math.hypot(x - q.x, y - q.y) - (r + q.r + 14);
+            const pillB = q.isOverflow
+              ? null
+              : { x1: q.x - 48, x2: q.x + 48, y1: q.y + q.r - 12, y2: q.y + q.r + 5 };
+            if (pillA && pillB && boxesOverlap(pillA, pillB)) {
+              clearance -= 40;
+            }
+            if (pillA && circleOverlapsBox(q.x, q.y, q.r + 2, pillA)) {
+              clearance -= 40;
+            }
+            if (pillB && circleOverlapsBox(x, y, r + 2, pillB)) {
+              clearance -= 40;
+            }
+            if (clearance < minScore) minScore = clearance;
+          }
+        }
+        return minScore;
+      };
+
+      const defaultScore = scoreBase(defaultBase);
+      if (defaultScore >= 0) return defaultBase;
+
+      let bestBase = defaultBase;
+      let bestScore = defaultScore;
+      let bestAbs = 0;
+      for (const d of deltas) {
+        const cand = defaultBase + d;
+        const sc = scoreBase(cand);
+        const absD = Math.abs(d);
+        if (sc > bestScore + 1e-6 || (Math.abs(sc - bestScore) <= 1e-6 && absD < bestAbs)) {
+          bestScore = sc;
+          bestBase = cand;
+          bestAbs = absD;
+        }
+      }
+      return bestBase;
+    }
+
     const nodes = [];
     const rings = { active: [], recent: [], archive: [] };
     for (const ring of ['active', 'recent', 'archive']) {
       const entries = finalizeRing(ring);
       const ringRadius = SONAR_RINGS[ring];
       const n = entries.length;
-      const baseDeg = RING_BASE_ANGLES[ring];
-      let angles = [];
-      if (n === 1) angles = [baseDeg];
-      else if (n === 2) angles = [baseDeg, baseDeg + 180];
-      else if (n >= 3) angles = entries.map((_, i) => baseDeg + (i * 360) / n);
+      const baseDeg =
+        ring === 'active'
+          ? RING_BASE_ANGLES[ring]
+          : pickNonCollidingBaseAngle(ring, n, entries, nodes);
+      const angles = ringAnglesForCount(baseDeg, n);
       const ringNodes = entries.map((pod, i) => {
         const angleDeg = angles[i];
         const angleRad = (angleDeg * Math.PI) / 180;
@@ -958,6 +1183,7 @@ const DshSonarLogic = (() => {
     SONAR_RINGS,
     DIAL_R,
     BOSS_R,
+    BOSS_NODE_ID,
     POD_RADII,
     OVERFLOW_R,
     WAVE_GAP_MS,
@@ -978,6 +1204,7 @@ const DshSonarLogic = (() => {
     buildClustersOrThreads,
     subdivideLargeGroup,
     classifyPodRing,
+    sortRunsForPod,
     layoutSonarPods,
     clampSonarZoom,
     getSonarLod,
@@ -985,6 +1212,7 @@ const DshSonarLogic = (() => {
     clusterStatusOf,
     formatAgySubagentLabel,
     findRunsForThreadToken,
+    findRunsForPlanThread,
     runTokens,
   };
 })();
@@ -5011,19 +5239,27 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
   function selectSonarPodInPlace(podId) {
     state.sonarSelectedPodId = podId || '';
+    const isBoss = podId === DshSonarLogic.BOSS_NODE_ID;
     const stage = document.querySelector('#graph-panel .sonar-stage');
     if (stage) {
       stage.querySelectorAll('.sonar-pod').forEach((el) => {
-        el.classList.toggle('is-selected', Boolean(podId) && el.dataset.podId === podId);
+        el.classList.toggle('is-selected', Boolean(podId) && !isBoss && el.dataset.podId === podId);
+      });
+      stage.querySelectorAll('.sonar-boss').forEach((el) => {
+        el.classList.toggle('is-selected', isBoss);
       });
     }
     const slot = document.querySelector('#graph-panel .sonar-inspector-slot');
     if (slot) {
-      const node =
-        podId && sonarLastLayout && Array.isArray(sonarLastLayout.nodes)
-          ? sonarLastLayout.nodes.find((n) => n.id === podId) || null
-          : null;
-      slot.innerHTML = node ? renderSonarInspector(node) : '';
+      if (isBoss) {
+        slot.innerHTML = renderSonarBossInspector(sonarLastLayout);
+      } else {
+        const node =
+          podId && sonarLastLayout && Array.isArray(sonarLastLayout.nodes)
+            ? sonarLastLayout.nodes.find((n) => n.id === podId) || null
+            : null;
+        slot.innerHTML = node ? renderSonarInspector(node) : '';
+      }
     }
   }
 
@@ -5268,8 +5504,10 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const bossPillW = Math.max(64, Math.ceil(DshSonarLogic.svgTextWidth(bossLabel) * 5.4) + 18);
     const bossPillH = 18;
     const bossPillCy = boss.r - 1;
+    const bossSelected = selectedId === DshSonarLogic.BOSS_NODE_ID;
     const bossWhale = renderPixelWhaleSvg('boss', 'boss', 'running', { innerOnly: true });
-    const bossSvg = `<g class="sonar-boss" transform="translate(0,0)">
+    const bossSvg = `<g class="sonar-boss${bossSelected ? ' is-selected' : ''}" data-boss-hub="1" transform="translate(0,0)" tabindex="0" role="button" aria-label="Boss session overview">
+      <title>${esc(`Boss / Session · ${boss.done}/${boss.total} done — Click for session overview, double-click to reset view`)}</title>
       <circle class="sonar-boss-halo sonar-boss-halo-2" r="${boss.r + 13}"/>
       <circle class="sonar-boss-halo sonar-boss-halo-1" r="${boss.r + 6}"/>
       <circle class="sonar-boss-disc" r="${boss.r}"/>
@@ -5387,6 +5625,67 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     </button>`;
   }
 
+  function renderSonarBossInspector(layout) {
+    const boss = layout?.boss || { done: 0, total: 0 };
+    const scopedRuns = DshSonarLogic.sortRunsForPod(filteredGraphRuns());
+    const runningCount = scopedRuns.filter((r) => String(r.status || '').toUpperCase() === 'RUNNING').length;
+    const waitingCount = scopedRuns.filter((r) =>
+      ['WAITING_APPROVAL', 'WAITING_QUESTION', 'NEEDS_ASSISTANCE', 'WAITING'].includes(String(r.status || '').toUpperCase()),
+    ).length;
+    const failedCount = scopedRuns.filter((r) =>
+      ['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(String(r.status || '').toUpperCase()),
+    ).length;
+    const totalTokens = scopedRuns.reduce((sum, r) => sum + DshSonarLogic.runTokens(r), 0);
+    const parts = [`${boss.done} of ${boss.total} done`];
+    if (runningCount > 0) parts.push(`${runningCount} running`);
+    if (waitingCount > 0) parts.push(`${waitingCount} waiting`);
+    if (failedCount > 0) parts.push(`${failedCount} failed`);
+    if (totalTokens > 0) parts.push(formatCompactTokens(totalTokens));
+    const bossStatus = runningCount > 0 ? 'running' : waitingCount > 0 ? 'waiting' : 'completed';
+    const bossTitle = state.conversationTitle || state.sessionPlan?.title || 'Boss / Session';
+    const goal = state.sessionPlan?.goal;
+    const goalHtml = goal?.title
+      ? `<div class="sonar-boss-goal"><span class="sonar-boss-goal-label">GOAL</span><span class="sonar-boss-goal-title">${esc(goal.title)}</span>${goal.line ? `<span class="sonar-boss-goal-line">${esc(goal.line)}</span>` : ''}</div>`
+      : '';
+    const urgent = scopedRuns.filter((r) => NEEDS_YOU_STATUSES.includes(r.status));
+    const needsHtml = urgent.length
+      ? `<div class="sonar-boss-needs">
+          <div class="sonar-boss-needs-head">Needs You · ${urgent.length}</div>
+          ${urgent
+            .map((r) => {
+              const rawName = String(r.memberName || r.role || r.taskId || 'worker').trim().replace(/^@+/, '');
+              return `<button type="button" class="sonar-boss-needs-row" data-task-id="${esc(r.taskId)}">
+                <span class="sonar-boss-needs-name">@${esc(rawName)}</span>
+                <span class="${statusTagClass(r.status)}">${esc(formatStatusLabel(r.status))}</span>
+                <span class="sonar-boss-needs-reason">${esc(cleanPreviewText(needsYouReason(r)))}</span>
+              </button>`;
+            })
+            .join('')}
+        </div>`
+      : '';
+    const body = scopedRuns.length
+      ? scopedRuns.map((r) => sonarInspectorMemberRowHtml(r, null)).join('')
+      : '<div class="sonar-insp-empty">No member runs in current scope.</div>';
+    return `<section class="sonar-inspector sonar-boss-inspector" aria-label="Boss session inspector">
+      <div class="sonar-insp-head">
+        ${pixelWhaleTileHtml('boss', 'boss', bossStatus, 28)}
+        <div class="sonar-insp-head-main">
+          <div class="sonar-insp-title">${esc(bossTitle)}</div>
+          <div class="sonar-insp-sub">${esc(parts.join(' · '))}</div>
+        </div>
+        <div class="sonar-boss-insp-actions">
+          <button type="button" class="ghost-btn sm" data-open-tab="overview">Overview</button>
+          ${state.boards.length > 0 ? '<button type="button" class="ghost-btn sm" data-open-tab="board">Board</button>' : ''}
+          <button type="button" class="ghost-btn sm" data-sonar-zoom="fit">Fit</button>
+        </div>
+        <button type="button" class="icon-btn sonar-insp-close" data-close-inspector aria-label="Close session inspector" title="Close">×</button>
+      </div>
+      ${goalHtml}
+      ${needsHtml}
+      <div class="sonar-insp-body">${body}</div>
+    </section>`;
+  }
+
   function renderSonarInspector(node) {
     if (!node) return '';
     const showExpand = Boolean(
@@ -5456,8 +5755,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     sonarLastBaseVb = base;
     const vbStr = sonarViewBoxString(base, zoom, state.sonarPanX, state.sonarPanY);
     const selectedId = state.sonarSelectedPodId;
+    const isBossSelected = selectedId === DshSonarLogic.BOSS_NODE_ID;
     const selectedNode =
-      selectedId && layout && Array.isArray(layout.nodes)
+      !isBossSelected && selectedId && layout && Array.isArray(layout.nodes)
         ? layout.nodes.find((n) => n.id === selectedId) || null
         : null;
     const stageSvg = renderSonarStageSvg(layout, { lod, selectedId });
@@ -5467,7 +5767,11 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       <span><span class="sonar-legend-glyph is-waiting" aria-hidden="true">⇢</span>Waiting / Retry</span>
       <span>Ring = Recency &amp; Depth</span>
     </div>`;
-    const inspector = selectedNode ? renderSonarInspector(selectedNode) : '';
+    const inspector = isBossSelected
+      ? renderSonarBossInspector(layout)
+      : selectedNode
+        ? renderSonarInspector(selectedNode)
+        : '';
     const showWaveHint =
       state.graphScope === 'latest' &&
       Array.isArray(layout?.nodes) &&
@@ -8238,6 +8542,11 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       selectSonarPodInPlace('');
       return;
     }
+    const bossEl = e.target.closest?.('[data-boss-hub]');
+    if (bossEl) {
+      selectSonarPodInPlace(DshSonarLogic.BOSS_NODE_ID);
+      return;
+    }
     const podEl = e.target.closest?.('[data-pod-id]');
     if (podEl) {
       const podId = podEl.dataset.podId || '';
@@ -8274,7 +8583,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
   $('graph-panel')?.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
-    const node = e.target.closest('[data-board-author], [data-task-id], [data-open-tab], [data-pod-id]');
+    const node = e.target.closest('[data-board-author], [data-task-id], [data-open-tab], [data-pod-id], [data-boss-hub]');
     if (!node) return;
     e.preventDefault();
     node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -8393,6 +8702,19 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const stage = e.target.closest?.('.sonar-stage');
     if (!stage) return;
     if (e.target.closest?.('.sonar-zoom-bar')) return;
+    if (e.target.closest?.('[data-boss-hub]')) {
+      state.sonarZoom = 1;
+      state.sonarPanX = 0;
+      state.sonarPanY = 0;
+      const nextLod = DshSonarLogic.getSonarLod(1);
+      if (nextLod !== state.sonarLod) {
+        state.sonarLod = nextLod;
+        renderGraphTab();
+      } else {
+        updateSonarViewBoxDom();
+      }
+      return;
+    }
     const podEl = e.target.closest?.('[data-pod-id]');
     if (podEl) {
       const podId = podEl.dataset.podId || '';

@@ -20,6 +20,36 @@ export type PolicyDecision =
 const SHELL_CHAIN_OPERATORS = /[;&|><`]|(\$\()/;
 const WINDOWS_ABS_PATH_RE = /[A-Za-z]:\\[^\s"'`]+/g;
 const POSIX_ABS_PATH_RE = /(?:^|[\s"'])\/[a-zA-Z0-9._/-]+/g;
+const WINDOWS_ACL_REPAIR_RE = /diagnose-windows-sandbox-acl(?:\.ps1)?/i;
+const WINDOWS_ACL_GRANT_FAILED_RE =
+  /windows-acl\s+workspace\s+grant\s+failed|SetNamedSecurityInfoW\s+failed\s*\(Win32\s*5\)|grantWrite\(/i;
+
+export type WindowsSandboxAclKind = 'repair-script' | 'grant-failed';
+
+export function classifyWindowsSandboxAclRequest(
+  req: DshApprovalRequestParams,
+  toolArgs?: Record<string, unknown>,
+): WindowsSandboxAclKind | undefined {
+  let argsText = '';
+  if (toolArgs) {
+    try {
+      argsText = JSON.stringify(toolArgs);
+    } catch {
+      argsText = '';
+    }
+  }
+  const text = `${req.reason ?? ''} ${extractCandidateCommand(req, toolArgs) ?? ''} ${argsText}`;
+  if (WINDOWS_ACL_REPAIR_RE.test(text)) return 'repair-script';
+  if (WINDOWS_ACL_GRANT_FAILED_RE.test(text)) return 'grant-failed';
+  return undefined;
+}
+
+export function isWindowsSandboxAclApproval(
+  approval: Pick<PendingApproval, 'toolName' | 'reason' | 'command' | 'filePath'>,
+): boolean {
+  const text = `${approval.reason ?? ''} ${approval.command ?? ''} ${approval.filePath ?? ''}`;
+  return WINDOWS_ACL_REPAIR_RE.test(text) || WINDOWS_ACL_GRANT_FAILED_RE.test(text);
+}
 
 function extractCandidateCommand(req: DshApprovalRequestParams, toolArgs?: Record<string, unknown>): string | undefined {
   if (toolArgs) {
@@ -73,6 +103,22 @@ export function evaluateApprovalPolicy(
 
   if (req.toolName.startsWith('mcp__collab_board__')) {
     return { decision: 'allow', outcome: 'allowed-once', matchedRule: 'tool:collab-board' };
+  }
+
+  const aclKind = classifyWindowsSandboxAclRequest(req, toolArgs);
+  if (aclKind === 'repair-script') {
+    return {
+      decision: 'escalate',
+      reason:
+        'Windows Sandbox ACL repair script (diagnose-windows-sandbox-acl.ps1) modifies NTFS permissions unconfined — requires Tier-3 user approval',
+    };
+  }
+  if (aclKind === 'grant-failed') {
+    return {
+      decision: 'escalate',
+      reason:
+        'Windows Sandbox ACL grant failed (Win32 5: workspace lacks NTFS WRITE_OWNER / Full Control) — requires Tier-3 user decision',
+    };
   }
 
   if (config.policy.escalateOutsideCwd) {

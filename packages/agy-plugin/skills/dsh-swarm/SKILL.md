@@ -58,18 +58,19 @@ All three UIs (`dsh_board`, `agy-dsh-app-ui`, `dsh-collab-board`) render pixel w
 
 ## Phase 2 — Reactive Wakeup on `[NEEDS_DECISION]`
 
-When the supervisor replies with `[NEEDS_DECISION]`:
+When the supervisor replies with `[NEEDS_DECISION]` (including `NEEDS_ASSISTANCE` / `board_request_help` blockers and Windows Sandbox ACL `SetNamedSecurityInfoW failed (Win32 5)` / `diagnose-windows-sandbox-acl.ps1`):
 
-1. Call `ask_question` with the exact Tier-3 decision, ambiguous `WAITING_QUESTION`, or `NEEDS_ASSISTANCE` blocker (include `taskId`, `requestId`, `toolName`/`command`, reason, and the suggested choices).
+1. Call `ask_question` with the exact Tier-3 decision, ambiguous `WAITING_QUESTION`, or `NEEDS_ASSISTANCE` blocker (include `taskId`, `requestId`, `toolName`/`command`, reason, and the suggested choices). For Windows Sandbox ACL (`Win32 5`), escalate **once** per workspace offering: (a) allow the official ACL repair script once, (b) deny shell and proceed with native file tools while Boss runs tests, or (c) user grants inheritable Full Control via `icacls "<parent>" /grant "%USERNAME%:(OI)(CI)F"`.
 2. Resume the **same** supervisor via `send_message({ Recipient: <supervisorConvId>, Message: ... })` with the user's decision. Never spawn a duplicate supervisor.
 
 ## Phase 3 — Reactive Wakeup on `[DONE]`
 
 When the supervisor replies with `[DONE]`:
 
-1. Independently verify the reported diffs, changed files, and test outputs.
-2. Integrate clean committed worktrees via `dsh_worktree({ action: "merge" | "cherry_pick" })` (**never `git push`**) and clean up merged worktrees safely (`action: "cleanup"` without `force` unless the user approves discarding unmerged work).
-3. Report concise verified results to the user (include `[Open DSH Collab](sidecar://agy-dsh-collab/dsh_board/)` when useful).
+1. **Mandatory Completion Gate**: Confirm from the supervisor summary and `dsh_list_members` that **zero** dispatched workers remain in `NEEDS_ASSISTANCE`, `WAITING_APPROVAL`, `WAITING_QUESTION`, `RUNNING`, or `INTERRUPTED`. If any remain blocked or active, resolve them via `dsh_send_message` (or `ask_question`) instead of reporting completion.
+2. Independently verify the reported diffs, changed files, and test outputs.
+3. Integrate clean committed worktrees via `dsh_worktree({ action: "merge" | "cherry_pick" })` (**never `git push`**) and clean up merged worktrees safely (`action: "cleanup"` without `force` unless the user approves discarding unmerged work).
+4. Report concise verified results to the user (include `[Open DSH Collab](sidecar://agy-dsh-collab/dsh_board/)` when useful).
 
 ## Guardrails
 

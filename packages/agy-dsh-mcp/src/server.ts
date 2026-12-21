@@ -378,7 +378,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
   const changeBus = getCollabChangeBus(options.collabHome);
 
   const server = new Server(
-    { name: 'agy-dsh-collab', version: '2.9.0' },
+    { name: 'agy-dsh-collab', version: '2.9.1' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -996,6 +996,9 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
                   memberName: o.memberName,
                   status: o.status,
                   durationMs: o.durationMs,
+                  ...(o.pendingApproval ? { pendingApproval: o.pendingApproval } : {}),
+                  ...(o.pendingQuestion ? { pendingQuestion: o.pendingQuestion } : {}),
+                  ...(o.pendingAssistance ? { pendingAssistance: o.pendingAssistance } : {}),
                 })),
               },
             };

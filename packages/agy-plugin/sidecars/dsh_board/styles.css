@@ -2106,7 +2106,8 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
   background: radial-gradient(circle at 50% 46%, var(--sonar-bg-a) 0%, var(--sonar-bg-b) 66%, #07111f 100%);
 }
 .sonar-stage.is-panning { cursor: grabbing; }
-.sonar-stage.is-panning .sonar-pod { cursor: grabbing; }
+.sonar-stage.is-panning .sonar-pod,
+.sonar-stage.is-panning .sonar-boss { cursor: grabbing; }
 .sonar-svg {
   display: block; width: 100%; max-width: 680px; height: auto;
   aspect-ratio: 1 / 1; margin: 0 auto; overflow: visible;
@@ -2151,6 +2152,24 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
   0% { opacity: 0.18; stroke-dashoffset: 14; }
   50% { opacity: 0.85; stroke-dashoffset: 4; }
   100% { opacity: 0.18; stroke-dashoffset: -6; }
+}
+.sonar-boss { cursor: pointer; outline: none; }
+.sonar-boss:hover .sonar-boss-disc {
+  stroke: rgba(147, 197, 253, 0.72);
+  stroke-width: 1.8;
+}
+.sonar-boss.is-selected .sonar-boss-disc {
+  stroke: var(--sonar-active);
+  stroke-width: 2.2;
+}
+.sonar-boss.is-selected .sonar-boss-halo-1 {
+  opacity: 0.75;
+  stroke-width: 2;
+}
+.sonar-boss:focus-visible .sonar-boss-halo-1 {
+  opacity: 0.9;
+  stroke: var(--sw-primary);
+  stroke-width: 2.2;
 }
 .sonar-boss-halo { fill: none; stroke: var(--sonar-active); pointer-events: none; }
 .sonar-boss-halo-1 { stroke-width: 1.2; opacity: 0.38; animation: sonarBossBreath 4.5s ease-in-out infinite; }
@@ -2355,6 +2374,41 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
   font-size: var(--text-2xs); color: var(--sw-fg-muted); font-variant-numeric: tabular-nums;
 }
 .sonar-insp-empty { padding: 8px; font-size: var(--text-xs); color: var(--sw-fg-muted); }
+.sonar-boss-inspector .sonar-insp-head { align-items: center; }
+.sonar-boss-inspector .av-tile { flex: none; border-radius: 8px; }
+.sonar-boss-insp-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.sonar-boss-goal {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px;
+  margin-bottom: 10px; padding: 8px 10px; border-radius: 10px;
+  background: color-mix(in srgb, var(--sonar-active) 7%, var(--sw-bg));
+  border: 1px solid color-mix(in srgb, var(--sonar-active) 18%, transparent);
+}
+.sonar-boss-goal-label {
+  font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
+  color: var(--sonar-active);
+}
+.sonar-boss-goal-title { font-size: var(--text-xs); font-weight: 600; color: var(--sw-fg); }
+.sonar-boss-goal-line { font-size: var(--text-2xs); color: var(--sw-fg-muted); flex-basis: 100%; }
+.sonar-boss-needs {
+  margin-bottom: 10px; padding: 8px; border-radius: 10px;
+  background: color-mix(in srgb, var(--g-waiting) 10%, var(--sw-card));
+  border: 1px solid color-mix(in srgb, var(--g-waiting) 32%, transparent);
+}
+.sonar-boss-needs-head {
+  font-size: 10.5px; font-weight: 700; color: var(--g-waiting);
+  padding: 0 4px 4px;
+}
+.sonar-boss-needs-row {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 5px 6px; border: 0; border-radius: 8px;
+  background: transparent; text-align: left; cursor: pointer;
+}
+.sonar-boss-needs-row:hover { background: var(--sw-hover); }
+.sonar-boss-needs-name { font-size: var(--text-xs); font-weight: 600; color: var(--sw-fg); white-space: nowrap; }
+.sonar-boss-needs-reason {
+  flex: 1 1 auto; min-width: 0; font-size: var(--text-2xs); color: var(--sw-fg-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* Board tab upgrades */
 .board-toolbar {

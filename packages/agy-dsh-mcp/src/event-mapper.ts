@@ -435,7 +435,9 @@ export class EventMapper {
   public currentPermissionMode: PermissionMode | undefined;
   public lastAssistantText = '';
   public lastError: string | undefined;
-  public detectedHelpRequest: { blocker: string; tried: string; need: string } | undefined;
+  public detectedHelpRequest:
+    | { blocker: string; tried: string; need: string; target?: string; seq?: number }
+    | undefined;
 
   constructor(options: EventMapperOptions = {}) {
     this.seq = options.initialSeq ?? 0;
@@ -498,6 +500,10 @@ export class EventMapper {
     root.status = status;
     if (activity !== undefined) root.activity = activity;
     root.updatedAt = new Date().toISOString();
+  }
+
+  clearDetectedHelpRequest(): void {
+    this.detectedHelpRequest = undefined;
   }
 
   isTeamEnabled(): boolean {
@@ -798,6 +804,36 @@ export class EventMapper {
           });
         }
 
+        if (
+          toolName === 'mcp__collab_board__board_request_help' ||
+          toolName === 'board_request_help' ||
+          toolName.endsWith('__board_request_help')
+        ) {
+          const blocker =
+            typeof parsedArgs.blocker === 'string' && parsedArgs.blocker.trim()
+              ? parsedArgs.blocker.trim()
+              : 'Blocked (see board_request_help call)';
+          const tried =
+            typeof parsedArgs.tried === 'string' && parsedArgs.tried.trim()
+              ? parsedArgs.tried.trim()
+              : 'See timeline steps above';
+          const need =
+            typeof parsedArgs.need === 'string' && parsedArgs.need.trim()
+              ? parsedArgs.need.trim()
+              : blocker;
+          const target =
+            typeof parsedArgs.target === 'string' && parsedArgs.target.trim()
+              ? parsedArgs.target.trim().replace(/^@/, '')
+              : undefined;
+          this.detectedHelpRequest = {
+            blocker,
+            tried,
+            need,
+            ...(target ? { target } : {}),
+          };
+          this.updateMemberActivity(sessionId, `Requesting help: ${summarizeText(blocker, 56)}`, 'waiting');
+        }
+
         if (kind === 'analyzed' && filePath) this.updateMemberActivity(sessionId, `Analyzing ${filePath}`);
         else if (kind === 'ran' && command) this.updateMemberActivity(sessionId, `Running ${summarizeText(command, 56)}`);
         else if (kind === 'edited' && filePath) this.updateMemberActivity(sessionId, `Editing ${filePath}`);
@@ -832,6 +868,26 @@ export class EventMapper {
         const command = call?.command;
         const durationMs = call ? Math.max(0, timeMs - call.startedAt) : undefined;
         const resultText = extractToolResultText(msg);
+
+        if (
+          !isError &&
+          (toolName === 'mcp__collab_board__board_request_help' ||
+            toolName === 'board_request_help' ||
+            toolName.endsWith('__board_request_help')) &&
+          this.detectedHelpRequest
+        ) {
+          let helpSeq = typeof meta.seq === 'number' && Number.isFinite(meta.seq) ? meta.seq : undefined;
+          if (helpSeq === undefined && resultText) {
+            const seqMatch = resultText.match(/posted\s*\(#(\d+)\)/i);
+            if (seqMatch?.[1]) {
+              const parsed = Number.parseInt(seqMatch[1], 10);
+              if (Number.isFinite(parsed)) helpSeq = parsed;
+            }
+          }
+          if (helpSeq !== undefined) {
+            this.detectedHelpRequest.seq = helpSeq;
+          }
+        }
 
         const kind =
           call?.kind ??
