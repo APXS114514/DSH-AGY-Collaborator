@@ -37,6 +37,7 @@ const DshSonarLogic = (() => {
   const PREFIX_FALLBACK_RE = /^([a-z]{2,8}\d*)[-_]/i;
   const CJK_WIDTH_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF\u3000-\u303F]/;
   const NARROW_WIDTH_RE = /[.,:;|!iIl1'`·\s]/;
+  const WIDE_WIDTH_RE = /[@MWmw]/;
 
   function statusUpper(status) {
     return String(status ?? '').trim().toUpperCase();
@@ -332,6 +333,7 @@ const DshSonarLogic = (() => {
     for (const ch of s) {
       if (CJK_WIDTH_RE.test(ch)) total += 1.85;
       else if (NARROW_WIDTH_RE.test(ch)) total += 0.55;
+      else if (WIDE_WIDTH_RE.test(ch)) total += 1.25;
       else total += 1.0;
     }
     return total;
@@ -366,6 +368,56 @@ const DshSonarLogic = (() => {
 
   function computeLineageNodeWidth(colCount) {
     return colCount <= 2 ? 216 : colCount === 3 ? 192 : 168;
+  }
+
+  function computeBoardNodeWidth(names) {
+    let maxNeeded = 168;
+    const list = Array.isArray(names) ? names : [];
+    for (const raw of list) {
+      const needed = 28 + Math.ceil(svgTextWidth(`@${String(raw ?? '').trim()}`) * 7.4) + 16;
+      if (needed > maxNeeded) maxNeeded = needed;
+    }
+    return Math.min(224, Math.ceil(Math.max(168, maxNeeded) / 4) * 4);
+  }
+
+  function computeBoardFlowLayout(names) {
+    const list = Array.isArray(names) ? names : [];
+    const nodeW = computeBoardNodeWidth(list);
+    const nodeH = 44;
+    const pad = 24;
+    const n = list.length;
+    let width;
+    let height;
+    const pos = new Map();
+    if (n <= 8) {
+      width = n <= 4 ? Math.max(720, nodeW * 3 + 160) : Math.max(820, Math.ceil(nodeW * 3.8 + 140));
+      height = n <= 4 ? 420 : Math.max(460, 380 + (n - 4) * 28);
+      const cx = width / 2;
+      const cy = height / 2;
+      const rx = Math.max(120, width / 2 - nodeW / 2 - 32);
+      const ry = Math.max(100, height / 2 - nodeH / 2 - 36);
+      list.forEach((name, i) => {
+        const angle = -Math.PI / 2 + (i * 2 * Math.PI) / Math.max(1, n);
+        const px = n === 1 ? cx : cx + rx * Math.cos(angle);
+        const py = n === 1 ? cy : cy + ry * Math.sin(angle);
+        pos.set(name, { x: px - nodeW / 2, y: py - nodeH / 2, cx: px, cy: py });
+      });
+    } else {
+      const cols = Math.ceil(Math.sqrt(n));
+      const rows = Math.ceil(n / cols);
+      const gapX = 40;
+      const gapY = 24;
+      width = pad * 2 + cols * nodeW + (cols - 1) * gapX;
+      height = pad * 2 + rows * nodeH + (rows - 1) * gapY;
+      list.forEach((name, i) => {
+        const c = i % cols;
+        const r = Math.floor(i / cols);
+        const x = pad + c * (nodeW + gapX);
+        const y = pad + r * (nodeH + gapY);
+        pos.set(name, { x, y, cx: x + nodeW / 2, cy: y + nodeH / 2 });
+      });
+    }
+    return { nodeW, nodeH, width, height, pos };
   }
 
   function svgMonoWidth(text) {
@@ -1196,6 +1248,8 @@ const DshSonarLogic = (() => {
     truncateSvgByWidth,
     clampSonarPan,
     computeLineageNodeWidth,
+    computeBoardNodeWidth,
+    computeBoardFlowLayout,
     svgMonoWidth,
     truncateMonoByWidth,
     fitNodeTextUnits,
@@ -5046,9 +5100,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       : '';
     const fullTitle = node.title || [node.label, node.sub].filter(Boolean).join(' · ');
     const title = fullTitle ? `<title>${esc(fullTitle)}</title>` : '';
-    const clipId =
-      'gn-clip-' +
-      String(node.id || `${Math.round(node.x)}_${Math.round(node.y)}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const rawClipKey = String(node.id || `${Math.round(node.x)}_${Math.round(node.y)}`);
+    let clipHash = 2166136261;
+    for (let i = 0; i < rawClipKey.length; i += 1) {
+      clipHash ^= rawClipKey.charCodeAt(i);
+      clipHash = Math.imul(clipHash, 16777619);
+    }
+    const clipId = `gn-clip-${rawClipKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)}-${(clipHash >>> 0).toString(36)}`;
     const clipW = Math.max(12, w - 10);
     return `<g class="${cls}"${attrs.length ? ` ${attrs.join(' ')}` : ''}${a11y} transform="translate(${Math.round(node.x)},${Math.round(node.y)})"><defs><clipPath id="${clipId}"><rect x="0" y="0" width="${clipW}" height="${h}" rx="8"/></clipPath></defs>${title}<rect class="graph-node-box" width="${w}" height="${h}" rx="8"/>${dot}<g clip-path="url(#${clipId})">${label}${sub}</g></g>`;
   }
@@ -5342,7 +5400,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
   function sonarPillSvg(rawLabel, cx, cy, maxUnits) {
     const label = DshSonarLogic.truncateSvgByWidth(rawLabel, maxUnits);
-    const pillW = Math.max(32, Math.ceil(DshSonarLogic.svgTextWidth(label) * 5.4) + 16);
+    const pillW = Math.max(32, Math.ceil(DshSonarLogic.svgTextWidth(label) * 6.0) + 16);
     const pillH = 17;
     return `<g class="sonar-pod-caption">
       <rect class="sonar-pod-pill" x="${(cx - pillW / 2).toFixed(1)}" y="${(cy - pillH / 2).toFixed(1)}" width="${pillW}" height="${pillH}" rx="${(pillH / 2).toFixed(1)}"/>
@@ -5378,9 +5436,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (lod === 'compact') {
       if (runs[0]) inner += sonarWhaleSvgAt(runs[0], node, 0, -5, soloScale);
       const ratioLabel = `${node.done}/${node.total}`;
-      const ratioMax = Math.max(4, Math.floor((node.r * 2 + 8) / 5.4));
+      const ratioMax = Math.max(4, Math.floor((node.r * 2 + 8) / 6.0));
       const label = DshSonarLogic.truncateSvgByWidth(ratioLabel, ratioMax);
-      const pillW = Math.max(28, Math.ceil(DshSonarLogic.svgTextWidth(label) * 5.4) + 14);
+      const pillW = Math.max(28, Math.ceil(DshSonarLogic.svgTextWidth(label) * 6.0) + 14);
       const cy = node.r - 4;
       inner += `<g class="sonar-pod-caption is-compact"><rect class="sonar-pod-pill" x="${(-pillW / 2).toFixed(1)}" y="${(cy - 8).toFixed(1)}" width="${pillW}" height="16" rx="8"/><text class="sonar-pod-pill-text" x="0" y="${(cy + 3.2).toFixed(1)}" text-anchor="middle">${esc(label)}</text></g>`;
       return `<g class="${classes.join(' ')}" data-pod-id="${esc(node.id)}" transform="translate(${node.x.toFixed(1)},${node.y.toFixed(1)})" tabindex="0" role="button">${inner}</g>`;
@@ -5430,7 +5488,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       const chipY = -node.r + 5;
       inner += `<g class="sonar-pod-token-chip"><rect x="${(-chipW / 2).toFixed(1)}" y="${chipY.toFixed(1)}" width="${chipW}" height="13" rx="6.5"/><text x="0" y="${(chipY + 9.5).toFixed(1)}" text-anchor="middle">${esc(tokLabel)}</text></g>`;
     }
-    const maxPillUnits = Math.max(6, Math.floor((node.r * 2 + 20) / 5.4));
+    const maxPillUnits = Math.max(6, Math.floor((node.r * 2 + 20) / 6.0));
     inner += sonarPillSvg(`${node.title} · ${node.done}/${node.total}`, 0, node.r - 4, maxPillUnits);
     return `<g class="${classes.join(' ')}" data-pod-id="${esc(node.id)}" transform="translate(${node.x.toFixed(1)},${node.y.toFixed(1)})" tabindex="0" role="button">${inner}</g>`;
   }
@@ -5501,7 +5559,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       .join('');
     const boss = layout.boss || { x: 0, y: 0, r: DshSonarLogic.BOSS_R, done: 0, total: 0 };
     const bossLabel = `Boss · ${boss.done}/${boss.total}`;
-    const bossPillW = Math.max(64, Math.ceil(DshSonarLogic.svgTextWidth(bossLabel) * 5.4) + 18);
+    const bossPillW = Math.max(64, Math.ceil(DshSonarLogic.svgTextWidth(bossLabel) * 6.0) + 18);
     const bossPillH = 18;
     const bossPillCy = boss.r - 1;
     const bossSelected = selectedId === DshSonarLogic.BOSS_NODE_ID;
@@ -6070,41 +6128,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       return `<div class="feed-empty"><div class="feed-empty-title">No board members yet</div><div>Messages and @mentions on #${esc(state.selectedBoardId || 'board')} will map the communication flow.</div></div>`;
     }
 
-    const NODE_W = 140;
-    const NODE_H = 36;
-    const PAD = 24;
-    const n = names.length;
-    let width;
-    let height;
-    const pos = new Map();
-    if (n <= 12) {
-      width = 720;
-      height = 420;
-      const cx = width / 2;
-      const cy = height / 2;
-      const rx = Math.max(120, width / 2 - NODE_W / 2 - 36);
-      const ry = Math.max(90, height / 2 - NODE_H / 2 - 44);
-      names.forEach((name, i) => {
-        const angle = -Math.PI / 2 + (i * 2 * Math.PI) / Math.max(1, n);
-        const px = n === 1 ? cx : cx + rx * Math.cos(angle);
-        const py = n === 1 ? cy : cy + ry * Math.sin(angle);
-        pos.set(name, { x: px - NODE_W / 2, y: py - NODE_H / 2, cx: px, cy: py });
-      });
-    } else {
-      const cols = Math.ceil(Math.sqrt(n));
-      const rows = Math.ceil(n / cols);
-      const GAP_X = 40;
-      const GAP_Y = 22;
-      width = PAD * 2 + cols * NODE_W + (cols - 1) * GAP_X;
-      height = PAD * 2 + rows * NODE_H + (rows - 1) * GAP_Y;
-      names.forEach((name, i) => {
-        const c = i % cols;
-        const r = Math.floor(i / cols);
-        const x = PAD + c * (NODE_W + GAP_X);
-        const y = PAD + r * (NODE_H + GAP_Y);
-        pos.set(name, { x, y, cx: x + NODE_W / 2, cy: y + NODE_H / 2 });
-      });
-    }
+    const { nodeW: NODE_W, nodeH: NODE_H, width, height, pos } = DshSonarLogic.computeBoardFlowLayout(names);
 
     const edgesHtml = [];
     for (const e of edgeMap.values()) {
@@ -6139,22 +6163,29 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     }
 
     const nodeHtml = names
-      .map((name) => {
+      .map((name, idx) => {
         const p = pos.get(name);
         const st = memberStatus.get(name) || '';
         const mappedStatus = st === 'needs_assistance' ? 'WAITING_QUESTION' : st === 'active' ? 'RUNNING' : st;
-        const dotState = st ? statusDotState(mappedStatus) : '';
-        const cls = `graph-node graph-node-board${state.boardAuthor === name ? ' is-active' : ''}`;
-        const dot = dotState ? `<circle class="graph-dot ${dotState}" cx="15" cy="${NODE_H / 2}" r="4"/>` : '';
-        const textX = dotState ? 28 : 14;
         const sub = st ? String(st).replace(/_/g, ' ') : '';
-        const labelY = sub ? NODE_H / 2 - 2 : NODE_H / 2 + 4;
-        return `<g class="${cls}" data-board-author="${esc(name)}" tabindex="0" role="button" transform="translate(${Math.round(p.x)},${Math.round(p.y)})"><title>@${esc(name)}</title><rect class="graph-node-box" width="${NODE_W}" height="${NODE_H}" rx="8"/>${dot}<text class="graph-node-label" x="${textX}" y="${labelY}">${esc(truncateSvgText(`@${name}`, 18))}</text>${sub ? `<text class="graph-node-sub" x="${textX}" y="${NODE_H / 2 + 13}">${esc(truncateSvgText(sub, 20))}</text>` : ''}</g>`;
+        return svgNodeHtml({
+          id: `board:${idx}:${name}`,
+          x: p.x,
+          y: p.y,
+          w: NODE_W,
+          h: NODE_H,
+          label: `@${name}`,
+          sub,
+          status: mappedStatus,
+          boardAuthor: name,
+          title: sub ? `@${name} · ${sub}` : `@${name}`,
+          cls: `graph-node-board${state.boardAuthor === name ? ' is-active' : ''}`,
+        });
       })
       .join('');
 
     const svg = `
-      <svg class="graph-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="Board communication flow">
+      <svg class="graph-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Board communication flow">
         <defs>
           <marker id="board-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path class="graph-arrow-head" d="M0 0L10 5L0 10Z"/>

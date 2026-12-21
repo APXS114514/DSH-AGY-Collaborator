@@ -521,4 +521,64 @@ describe('DshSonarLogic (pure module)', () => {
     expect(pods.some((p) => p.title === 'Other Runs')).toBe(false);
     expect(pods.every((p) => p.done === 1 && p.total === 1)).toBe(true);
   });
+
+  it('svgTextWidth weights wide glyphs (@, M, W, m, w) at 1.25', () => {
+    for (const ch of ['@', 'M', 'W', 'm', 'w']) {
+      expect(logic.svgTextWidth(ch)).toBeCloseTo(1.25, 5);
+    }
+  });
+
+  it('computeBoardNodeWidth sizes cleanly for long member names and caps at 224', () => {
+    const names = [
+      'dsh-supervisor',
+      'wiki-hosts-analyst',
+      'wiki-net-storage-analyst',
+      'report-integrator',
+    ];
+    const nodeW = logic.computeBoardNodeWidth(names) as number;
+    expect(nodeW).toBeGreaterThanOrEqual(180);
+    expect(nodeW).toBeLessThanOrEqual(224);
+    const maxLabelUnits = logic.fitNodeTextUnits(nodeW - 28 - 14, 'label') as number;
+    expect(logic.truncateSvgByWidth('@wiki-hosts-analyst', maxLabelUnits)).toBe('@wiki-hosts-analyst');
+    expect(logic.truncateSvgByWidth('@report-integrator', maxLabelUnits)).toBe('@report-integrator');
+    expect(logic.computeBoardNodeWidth(['a'.repeat(80)])).toBe(224);
+  });
+
+  it('computeBoardFlowLayout keeps nodes in bounds without overlap for n = 1, 2, 4, 6, 8, 9, 12', () => {
+    for (const n of [1, 2, 4, 6, 8, 9, 12]) {
+      const names = Array.from({ length: n }, (_, i) => `wiki-member-${i}-analyst`);
+      const layout = logic.computeBoardFlowLayout(names) as {
+        nodeW: number;
+        nodeH: number;
+        width: number;
+        height: number;
+        pos: Map<string, { x: number; y: number; cx: number; cy: number }>;
+      };
+      const boxes = names.map((name) => {
+        const p = layout.pos.get(name)!;
+        expect(p).toBeTruthy();
+        expect(p.x).toBeGreaterThanOrEqual(0);
+        expect(p.y).toBeGreaterThanOrEqual(0);
+        expect(p.x + layout.nodeW).toBeLessThanOrEqual(layout.width);
+        expect(p.y + layout.nodeH).toBeLessThanOrEqual(layout.height);
+        return p;
+      });
+      for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          const a = boxes[i]!;
+          const b = boxes[j]!;
+          const overlapsX = a.x < b.x + layout.nodeW && b.x < a.x + layout.nodeW;
+          const overlapsY = a.y < b.y + layout.nodeH && b.y < a.y + layout.nodeH;
+          expect(overlapsX && overlapsY).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('renderBoardFlowGraph delegates layout and clipped node rendering to shared helpers', () => {
+    const source = fs.readFileSync(appJsPath, 'utf8');
+    expect(source).toContain('DshSonarLogic.computeBoardFlowLayout(');
+    expect(source).toContain('svgNodeHtml({');
+    expect(source).not.toContain('truncateSvgText(`@${name}`, 18)');
+  });
 });
