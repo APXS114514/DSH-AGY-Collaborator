@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DSH Collab</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+      href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:ROND,opsz,slnt,wdth,wght@0..100,6..144,-10..0,92..100,100..1000&family=Google+Sans+Code:ital,wght@0,300..800;1,300..800&display=swap"
+    />
+    <style>
+      :root {
+        --ag-init-bg: #f7f7f8;
+        --ag-init-fg: #1d1f21;
+        --ag-init-fill: rgba(0, 0, 0, 0.06);
+        --ag-init-hi: rgba(0, 0, 0, 0.11);
+        --ag-init-line: rgba(0, 0, 0, 0.08);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --ag-init-bg: #181a1f;
+          --ag-init-fg: #e6e8eb;
+          --ag-init-fill: rgba(255, 255, 255, 0.08);
+          --ag-init-hi: rgba(255, 255, 255, 0.13);
+          --ag-init-line: rgba(255, 255, 255, 0.09);
+        }
+      }
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--color-background-primary, var(--ag-init-bg));
+        color: var(--color-text-primary, var(--ag-init-fg));
+        font-family: var(--font-sans, "Google Sans Flex", "Google Sans", system-ui, -apple-system, sans-serif);
+      }
+      .ag-loading {
+        padding: 16px max(16px, calc((100% - 760px) / 2));
+      }
+      .ag-skel {
+        display: block;
+        border-radius: 4px;
+        height: 10px;
+        background: linear-gradient(110deg, var(--ag-init-fill) 25%, var(--ag-init-hi) 40%, var(--ag-init-fill) 55%);
+        background-size: 200% 100%;
+        animation: ag-skel-shimmer 1.5s ease-in-out infinite;
+      }
+      @keyframes ag-skel-shimmer {
+        from { background-position: 200% 0; }
+        to { background-position: -200% 0; }
+      }
+      .ag-skel-hd { display: flex; flex-direction: column; gap: 8px; }
+      .ag-skel-tabs {
+        display: flex; gap: 20px; margin: 18px 0 16px;
+        padding-bottom: 10px; border-bottom: 1px solid var(--ag-init-line);
+      }
+      .ag-skel-rows { display: flex; flex-direction: column; gap: 22px; }
+      .ag-skel-stack { display: flex; flex-direction: column; gap: 8px; }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div id="loading" class="ag-loading" data-testid="dsh-loading" aria-live="polite" aria-busy="true">
+        <div class="ag-skel-hd">
+          <span class="ag-skel" style="width: 42%; height: 12px"></span>
+          <span class="ag-skel" style="width: 26%"></span>
+        </div>
+        <div class="ag-skel-tabs">
+          <span class="ag-skel" style="width: 52px; height: 12px"></span>
+          <span class="ag-skel" style="width: 52px; height: 12px"></span>
+          <span class="ag-skel" style="width: 52px; height: 12px"></span>
+        </div>
+        <div class="ag-skel-rows" aria-hidden="true">
+          <div class="ag-skel-stack"><span class="ag-skel" style="width: 24%"></span><span class="ag-skel" style="width: 84%"></span></div>
+          <div class="ag-skel-stack"><span class="ag-skel" style="width: 19%"></span><span class="ag-skel" style="width: 72%"></span></div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

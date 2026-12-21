@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "dsh": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+      "env": {
+        "AGY_DSH_APP_HTML": "${PLUGIN_ROOT}/dist/app.html"
+      }
+    }
+  }
+}

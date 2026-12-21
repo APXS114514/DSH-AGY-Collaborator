@@ -1,0 +1,21 @@
+node_modules/
+dist/
+lib/
+*.tsbuildinfo
+*.map
+.dsh-agy-collab/
+.tmp/
+.DS_Store
+/release/
+
+# Staged sidecar bundle (rebuilt by pnpm run build)
+packages/agy-plugin/sidecars/dsh_board/main.mjs
+packages/agy-plugin/sidecars/dsh_board/main.mjs.map
+
+# Internal local development reports (not part of open-source tree)
+MVP_REPORT.md
+V2_UPGRADE_REPORT.md
+V2_1_MULTICHANNEL_REPORT.md
+PLAN_B_PROGRESS.md
+SWARM_ARCHITECTURE_AND_GAP_REPORT.md
+TECHNICAL_ROADMAP.md

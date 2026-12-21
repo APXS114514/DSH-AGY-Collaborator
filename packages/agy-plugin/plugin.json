@@ -1,0 +1,15 @@
+{
+  "name": "agy-dsh-collab",
+  "displayName": "DSH Collab Executor",
+  "version": "2.9.0",
+  "author": "Saknutella",
+  "homepage": "https://github.com/Saknutella/DSH-AGY-Collaborator",
+  "repository": "https://github.com/Saknutella/DSH-AGY-Collaborator",
+  "description": "Orchestrate local DeepSeek Harness (dsh --profile sdk) coding tasks with collapsible native-style timelines, inline diffs, 3-tier approval gates, and isolated session storage.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Delegate implementing a new feature in this repo to DSH and show the live timeline",
+    "Open the DSH Collab board to inspect recent runs, diffs, and token usage",
+    "Dispatch a multi-file refactor to DSH with approval review before destructive commands"
+  ]
+}

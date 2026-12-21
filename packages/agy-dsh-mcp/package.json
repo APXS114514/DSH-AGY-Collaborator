@@ -1,0 +1,23 @@
+{
+  "name": "@agy-dsh-collab/mcp",
+  "version": "2.9.0",
+  "private": true,
+  "author": "Saknutella",
+  "homepage": "https://github.com/Saknutella/DSH-AGY-Collaborator#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Saknutella/DSH-AGY-Collaborator.git",
+    "directory": "packages/agy-dsh-mcp"
+  },
+  "type": "module",
+  "main": "./dist/mcp-server.mjs",
+  "scripts": {
+    "build": "node scripts/build.mjs && tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@agy-dsh-collab/shared": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.11.4",
+    "zod": "^3.24.2"
+  }
+}

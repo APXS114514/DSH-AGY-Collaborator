@@ -1,0 +1,35 @@
+{
+  "name": "@agy-dsh-collab/shared",
+  "version": "2.9.0",
+  "private": true,
+  "author": "Saknutella",
+  "homepage": "https://github.com/Saknutella/DSH-AGY-Collaborator#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Saknutella/DSH-AGY-Collaborator.git",
+    "directory": "packages/shared"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ui-logic": {
+      "types": "./dist/ui-logic.d.ts",
+      "default": "./dist/ui-logic.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "js-yaml": "^5.5.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9"
+  }
+}

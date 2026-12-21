@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "DSH Collab",
+  "description": "Live view of collaborative DeepSeek Harness runs, collapsible timelines, inline diffs, and isolated session cleanup.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "DSH Collab",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "DSH Collab"
+      }
+    ]
+  }
+}

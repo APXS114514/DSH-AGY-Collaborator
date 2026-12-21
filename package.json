@@ -1,0 +1,30 @@
+{
+  "name": "agy-dsh-collab-monorepo",
+  "version": "2.9.0",
+  "private": true,
+  "author": "Saknutella",
+  "homepage": "https://github.com/Saknutella/DSH-AGY-Collaborator#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Saknutella/DSH-AGY-Collaborator.git"
+  },
+  "type": "module",
+  "packageManager": "pnpm@11.23.0",
+  "scripts": {
+    "build": "pnpm --filter @agy-dsh-collab/shared build && pnpm --filter @agy-dsh-collab/app-ui build && pnpm --filter @agy-dsh-collab/mcp build && pnpm --filter @agy-dsh-collab/plugin build && pnpm --filter dsh-agy-collab-board build",
+    "typecheck": "pnpm --filter @agy-dsh-collab/shared typecheck && pnpm --filter @agy-dsh-collab/mcp typecheck && pnpm --filter @agy-dsh-collab/app-ui typecheck && pnpm --filter dsh-agy-collab-board typecheck",
+    "test": "vitest run",
+    "smoke:mock": "node scripts/smoke-dsh-sdk.mjs --mock",
+    "smoke:live": "node scripts/smoke-dsh-sdk.mjs",
+    "package": "node scripts/package-release.mjs",
+    "package:fast": "node scripts/package-release.mjs --skip-build",
+    "version:bump": "node scripts/bump-version.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

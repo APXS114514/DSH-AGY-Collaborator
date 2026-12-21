@@ -1,0 +1,16 @@
+{
+  "name": "@agy-dsh-collab/plugin",
+  "version": "2.9.0",
+  "private": true,
+  "author": "Saknutella",
+  "homepage": "https://github.com/Saknutella/DSH-AGY-Collaborator#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Saknutella/DSH-AGY-Collaborator.git",
+    "directory": "packages/agy-plugin"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/stage.mjs"
+  }
+}
