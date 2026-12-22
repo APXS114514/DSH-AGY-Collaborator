@@ -378,7 +378,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
   const changeBus = getCollabChangeBus(options.collabHome);
 
   const server = new Server(
-    { name: 'agy-dsh-collab', version: '2.9.3' },
+    { name: 'agy-dsh-collab', version: '2.9.4' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -1487,7 +1487,10 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
             saveAsGlobalDefault: parsed.saveAsGlobalDefault,
           });
           changeBus.notify('runs');
-          const payload = formatAppSessionModelsPayload(view, parsed.conversationId);
+          const payload = {
+            ...formatAppSessionModelsPayload(view, parsed.conversationId),
+            rev: changeBus.getRev(),
+          };
           return {
             content: [{ type: 'text', text: JSON.stringify(payload) }],
             structuredContent: payload,

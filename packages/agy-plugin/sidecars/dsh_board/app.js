@@ -2394,12 +2394,72 @@ const DshBoardTreeLogic = (() => {
     return { projects: orderedProjects };
   }
 
+  function computeInitialProviderOrder(providers, checkedKeys) {
+    const list = Array.isArray(providers) ? providers : [];
+    const checkedSet =
+      checkedKeys && typeof checkedKeys.has === 'function'
+        ? checkedKeys
+        : new Set(Array.isArray(checkedKeys) ? checkedKeys : []);
+    const checked = [];
+    const rest = [];
+    for (const prov of list) {
+      const hasChecked = (Array.isArray(prov?.models) ? prov.models : []).some((m) => {
+        const key = m?.modelKey || (m?.provider && m?.id ? `${m.provider}/${m.id}` : `${prov?.provider || ''}/${m?.id || ''}`);
+        return checkedSet.has(key);
+      });
+      if (hasChecked) checked.push(prov.provider);
+      else rest.push(prov.provider);
+    }
+    return [...checked, ...rest];
+  }
+
+  function orderModelProviders(providers, pinnedOrder) {
+    const list = Array.isArray(providers) ? providers : [];
+    const order = Array.isArray(pinnedOrder) ? pinnedOrder : [];
+    if (order.length === 0) return list.slice();
+    const rank = new Map();
+    order.forEach((id, idx) => rank.set(id, idx));
+    return list
+      .map((p, idx) => ({ p, idx }))
+      .sort((a, b) => {
+        const ra = rank.has(a.p.provider) ? rank.get(a.p.provider) : Number.MAX_SAFE_INTEGER;
+        const rb = rank.has(b.p.provider) ? rank.get(b.p.provider) : Number.MAX_SAFE_INTEGER;
+        return ra !== rb ? ra - rb : a.idx - b.idx;
+      })
+      .map((x) => x.p);
+  }
+
+  function applyOptimisticModelPolicy(sm, models, defaultModelKey) {
+    const nextModels = (Array.isArray(models) ? models : []).map((m) => ({ ...m }));
+    const defKey =
+      defaultModelKey && nextModels.some((m) => m.modelKey === defaultModelKey)
+        ? defaultModelKey
+        : nextModels[0]?.modelKey || '';
+    const defEntry = nextModels.find((m) => m.modelKey === defKey);
+    const nextDefaults = defEntry
+      ? {
+          provider: defEntry.provider,
+          model: defEntry.model,
+          modelKey: defEntry.modelKey,
+          ...(defEntry.reasoningEffort ? { reasoningEffort: defEntry.reasoningEffort } : {}),
+        }
+      : sm?.defaults;
+    return {
+      ...sm,
+      policy: { ...(sm?.policy || {}), defaultModelKey: defKey, models: nextModels },
+      defaults: nextDefaults,
+    };
+  }
+
   return {
     normalizeBoardChannel,
     wsShort,
     resolveBoardMeta,
     filterBoards,
     buildGlobalBoardTree,
+    computeInitialProviderOrder,
+    orderModelProviders,
+    applyOptimisticModelPolicy,
   };
 })();
 if (typeof globalThis !== 'undefined') globalThis.__DSH_BOARD_TREE_LOGIC__ = DshBoardTreeLogic;
@@ -2488,6 +2548,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     sessionLocked: false,
     modelsSearch: '',
     modelsCheckedOnly: false,
+    modelsProviderOrder: [],
     modelsLoadedForConv: '',
     modelPopoverOpen: false,
     modelSaving: false,
@@ -4641,6 +4702,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       const url = `/api/session-models${qs.toString() ? `?${qs.toString()}` : ''}`;
       const res = await getJson(url);
       if (res && Array.isArray(res.providers)) {
+        if (refresh || state.modelsLoadedForConv !== (state.conversationId || '')) {
+          state.modelsProviderOrder = [];
+        }
         state.sessionModels = res;
         state.modelCatalog = res;
         state.modelsLoadedForConv = state.conversationId || '';
@@ -4658,53 +4722,207 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     }
   }
 
-  async function saveSessionModelPool(nextEntries, nextDefaultKey, saveAsGlobalDefault = false) {
+  function renderModelsTabWithAnchor(anchorModelKey) {
+    const panel = $('models-panel');
+    const findRow = () => {
+      if (!panel || !anchorModelKey) return null;
+      return [...panel.querySelectorAll('.model-row[data-model-key]')].find(
+        (el) => el.dataset.modelKey === anchorModelKey,
+      ) || null;
+    };
+    const beforeRow = findRow();
+    const beforeTop = beforeRow ? beforeRow.getBoundingClientRect().top : null;
+    renderModelsTab();
+    if (beforeTop !== null) {
+      const afterRow = findRow();
+      if (afterRow) {
+        const delta = afterRow.getBoundingClientRect().top - beforeTop;
+        if (Math.abs(delta) > 0.5) window.scrollBy(0, delta);
+      }
+    }
+  }
+
+  const MODELS_SAVE_DEBOUNCE_MS = 350;
+  const MODEL_STAR_FILLED =
+    '<svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.6 9.9 5.5l4.3.6-3.1 3 .7 4.3L8 11.4l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.6Z"/></svg>';
+  const MODEL_STAR_OUTLINE =
+    '<svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9 9.8 5.6l4.1.6-3 2.9.7 4.1L8 11.3l-3.6 1.9.7-4.1-3-2.9 4.1-.6L8 1.9Z"/></svg>';
+  let pendingModelsSave = null;
+  let modelsSaveTimer = null;
+  let modelsSaveInFlight = false;
+  let modelsSaveGen = 0;
+  let modelsEchoSuppressUntil = 0;
+
+  function syncModelsDomInPlace(anchorModelKey = '', uncheckedKey = '') {
+    const sm = state.sessionModels;
+    const panel = $('models-panel');
+    if (!sm || !panel) return;
+    if (state.modelsCheckedOnly && uncheckedKey) {
+      renderModelsTabWithAnchor(anchorModelKey);
+      return;
+    }
+    const locked = isSessionPoolLocked();
+    const policyModels = Array.isArray(sm.policy?.models) ? sm.policy.models : [];
+    const policyByKey = new Map(policyModels.map((m) => [m.modelKey, m]));
+    const modelsByKey = new Map((Array.isArray(sm.models) ? sm.models : []).map((m) => [m.modelKey, m]));
+    const defaultKey = sm.policy?.defaultModelKey || sm.defaults?.modelKey || '';
+
+    const findAnchor = () => {
+      if (!anchorModelKey) return null;
+      return [...panel.querySelectorAll('.model-row[data-model-key]')].find(
+        (el) => el.dataset.modelKey === anchorModelKey,
+      ) || null;
+    };
+    const beforeRow = findAnchor();
+    const beforeTop = beforeRow ? beforeRow.getBoundingClientRect().top : null;
+
+    for (const row of panel.querySelectorAll('.model-row[data-model-key]')) {
+      const key = row.dataset.modelKey || '';
+      const entry = policyByKey.get(key);
+      const checked = Boolean(entry);
+      const isDef = key === defaultKey;
+      const spec = modelsByKey.get(key);
+      const rowReady = spec?.keyStatus === 'ready';
+      row.classList.toggle('is-default', isDef);
+      const cb = row.querySelector('input[data-toggle-model]');
+      if (cb) {
+        cb.checked = checked;
+        cb.disabled = locked || !rowReady;
+      }
+      const sel = row.querySelector('select[data-effort-model]');
+      if (sel) {
+        sel.disabled = !checked || locked;
+        const eff = entry?.reasoningEffort || spec?.reasoning?.defaultEffort || 'high';
+        if (eff && sel.value !== eff) sel.value = eff;
+      }
+      const star = row.querySelector('[data-default-model]');
+      if (star) {
+        star.disabled = !checked || locked;
+        star.classList.toggle('is-default', isDef);
+        star.title = isDef ? '当前默认首选模型' : '设为本 Session 默认首选';
+        star.innerHTML = isDef ? MODEL_STAR_FILLED : MODEL_STAR_OUTLINE;
+      }
+    }
+    const tabCount = $('tab-count-models');
+    if (tabCount) tabCount.textContent = policyModels.length ? String(policyModels.length) : '';
+    const checkedBtn = $('btn-models-checked-only');
+    if (checkedBtn) checkedBtn.textContent = `仅看已勾选 (${policyModels.length})`;
+    const sumStrong = panel.querySelector('.models-summary-chip strong');
+    if (sumStrong) sumStrong.textContent = String(policyModels.length);
+    const saveGlobalBtn = $('btn-models-save-global');
+    if (saveGlobalBtn) saveGlobalBtn.disabled = locked || policyModels.length === 0;
+    const poolStrip = panel.querySelector('.models-pool-strip');
+    if (poolStrip) {
+      poolStrip.innerHTML = policyModels
+        .map((pm) => {
+          const key = pm.modelKey || `${pm.provider || ''}/${pm.model || ''}`;
+          const isDef = key === defaultKey;
+          const label = formatCompactModel(pm.provider || '', pm.model || key, pm.reasoningEffort || '');
+          return `<span class="models-pool-chip${isDef ? ' is-default' : ''}" title="${esc(key)}">${isDef ? '<span class="pool-star" aria-hidden="true">★</span>' : ''}<span>${esc(label || key)}</span></span>`;
+        })
+        .join('');
+    }
+    renderModelConfig();
+    if (beforeTop !== null) {
+      const afterRow = findAnchor();
+      if (afterRow) {
+        const delta = afterRow.getBoundingClientRect().top - beforeTop;
+        if (Math.abs(delta) > 0.5) window.scrollBy(0, delta);
+      }
+    }
+  }
+
+  async function flushSessionModelSave() {
+    if (modelsSaveTimer !== null) {
+      clearTimeout(modelsSaveTimer);
+      modelsSaveTimer = null;
+    }
+    if (modelsSaveInFlight || !pendingModelsSave) return;
+    const batch = pendingModelsSave;
+    pendingModelsSave = null;
+    const sentGen = modelsSaveGen;
+    modelsSaveInFlight = true;
+    state.modelSaving = true;
+    try {
+      const resp = await postJsonResult('/api/session-models', {
+        ...(batch.convId ? { conversationId: batch.convId } : {}),
+        models: batch.models,
+        defaultModelKey: batch.defaultModelKey,
+        saveAsGlobalDefault: batch.saveAsGlobalDefault,
+      });
+      if (resp.ok && resp.data && !resp.data.error) {
+        if (resp.data.policySig) state.lastPolicySig = resp.data.policySig;
+        modelsEchoSuppressUntil = Date.now() + 2000;
+        if (sentGen === modelsSaveGen && !pendingModelsSave && batch.convId === (state.conversationId || '')) {
+          state.sessionModels = resp.data;
+          state.modelCatalog = resp.data;
+          state.modelError = '';
+          syncModelsDomInPlace();
+          if (batch.saveAsGlobalDefault) {
+            showToast(`已设为新会话默认模型池 (首选 ${resp.data.defaults?.modelKey || batch.defaultModelKey})`);
+          } else {
+            showToast(`已保存 (${batch.models.length} 个可用)`);
+          }
+        }
+      } else {
+        pendingModelsSave = null;
+        modelsEchoSuppressUntil = 0;
+        const msg = resp.data?.error || `HTTP ${resp.status}`;
+        state.modelError = msg;
+        showToast(msg);
+        void loadModels(false);
+      }
+    } catch (err) {
+      pendingModelsSave = null;
+      modelsEchoSuppressUntil = 0;
+      const msg = err instanceof Error ? err.message : String(err);
+      state.modelError = msg;
+      showToast(msg);
+      void loadModels(false);
+    } finally {
+      modelsSaveInFlight = false;
+      state.modelSaving = false;
+      if (pendingModelsSave) void flushSessionModelSave();
+    }
+  }
+
+  function queueSessionModelSave(nextEntries, nextDefaultKey, opts = {}) {
     if (isSessionPoolLocked()) {
       showToast('有任务运行中，完成后可修改');
+      syncModelsDomInPlace(opts.anchorModelKey || '');
       return;
     }
     if (!Array.isArray(nextEntries) || nextEntries.length === 0) {
       showToast('至少保留 1 个可用模型');
+      syncModelsDomInPlace(opts.anchorModelKey || '');
       return;
     }
-    state.modelSaving = true;
-    renderModelsTab();
-    try {
-      const resp = await postJsonResult('/api/session-models', {
-        ...(state.conversationId ? { conversationId: state.conversationId } : {}),
-        models: nextEntries,
-        defaultModelKey: nextDefaultKey,
-        saveAsGlobalDefault,
-      });
-      if (resp.ok && resp.data && !resp.data.error) {
-        state.sessionModels = resp.data;
-        state.modelCatalog = resp.data;
-        state.modelError = '';
-        renderModelConfig();
-        renderHeaderAndTabs();
-        renderModelsTab();
-        if (saveAsGlobalDefault) {
-          showToast(`已设为新会话默认模型池 (首选 ${resp.data.defaults?.modelKey || nextDefaultKey})`);
-        } else {
-          showToast(`模型池已更新 (${nextEntries.length} 个可用)`);
-        }
-      } else {
-        const msg = resp.data?.error || `HTTP ${resp.status}`;
-        state.modelError = msg;
-        showToast(msg);
-        if (resp.status === 409) {
-          void loadModels(false);
-        }
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      state.modelError = msg;
-      showToast(msg);
-    } finally {
-      state.modelSaving = false;
-      renderModelConfig();
-      renderModelsTab();
+    const convId = state.conversationId || '';
+    if (state.sessionModels) {
+      state.sessionModels = DshBoardTreeLogic.applyOptimisticModelPolicy(
+        state.sessionModels,
+        nextEntries,
+        nextDefaultKey,
+      );
+      state.modelCatalog = state.sessionModels;
     }
+    modelsSaveGen += 1;
+    pendingModelsSave = {
+      models: nextEntries.map((m) => ({ ...m })),
+      defaultModelKey: state.sessionModels?.policy?.defaultModelKey || nextDefaultKey,
+      saveAsGlobalDefault: Boolean(
+        (pendingModelsSave?.convId === convId && pendingModelsSave.saveAsGlobalDefault) ||
+          opts.saveAsGlobalDefault,
+      ),
+      convId,
+    };
+    syncModelsDomInPlace(opts.anchorModelKey || '', opts.uncheckedKey || '');
+    if (modelsSaveTimer !== null) {
+      clearTimeout(modelsSaveTimer);
+      modelsSaveTimer = null;
+    }
+    if (opts.immediate) void flushSessionModelSave();
+    else modelsSaveTimer = setTimeout(() => void flushSessionModelSave(), MODELS_SAVE_DEBOUNCE_MS);
   }
 
   function renderModelsTab() {
@@ -4754,10 +4972,16 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         return { ...prov, models: matchingModels, hasChecked };
       })
       .filter((p) => p.models.length > 0);
-    const filteredProviders = [
-      ...mappedProviders.filter((p) => p.hasChecked),
-      ...mappedProviders.filter((p) => !p.hasChecked),
-    ];
+    if (state.modelsProviderOrder.length === 0 && sm.providers.length > 0) {
+      state.modelsProviderOrder = DshBoardTreeLogic.computeInitialProviderOrder(
+        sm.providers,
+        new Set(policyByKey.keys()),
+      );
+    }
+    const filteredProviders = DshBoardTreeLogic.orderModelProviders(
+      mappedProviders,
+      state.modelsProviderOrder,
+    );
 
     const lockBanner = locked
       ? `<div class="models-lock-banner" data-testid="models-lock-banner">
@@ -4791,15 +5015,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
                   const entry = policyByKey.get(m.modelKey);
                   const isDef = m.modelKey === defaultKey;
                   const rowReady = m.keyStatus === 'ready';
-                  const canToggle = !locked && !state.modelSaving && rowReady;
-                  const canEditEnabled = checked && !locked && !state.modelSaving;
+                  const canToggle = !locked && rowReady;
+                  const canEditEnabled = checked && !locked;
                   const ctxK = Math.round((m.contextWindow || 1000000) / 1024);
                   const outK = Math.round((m.defaultMaxTokens || 128000) / 1000);
                   const efforts = m.reasoning?.efforts || [];
                   const curEffort = entry?.reasoningEffort || m.reasoning?.defaultEffort || 'high';
-                  const starSvg = isDef
-                    ? '<svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.6 9.9 5.5l4.3.6-3.1 3 .7 4.3L8 11.4l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.6Z"/></svg>'
-                    : '<svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9 9.8 5.6l4.1.6-3 2.9.7 4.1L8 11.3l-3.6 1.9.7-4.1-3-2.9 4.1-.6L8 1.9Z"/></svg>';
+                  const starSvg = isDef ? MODEL_STAR_FILLED : MODEL_STAR_OUTLINE;
 
                   const effortControl = !m.supportsReasoning
                     ? '<span class="effort-na" title="Non-reasoning model">—</span>'
@@ -4885,8 +5107,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           <span class="models-summary-chip">${esc(sourceHint)} · 已勾选 <strong>${policyModels.length}</strong> / ${sm.models?.length || 0}</span>
         </div>
         <div class="models-actions">
-          <button type="button" id="btn-models-refresh" class="ghost-btn sm" ${state.modelSaving ? 'disabled' : ''}>刷新渠道</button>
-          <button type="button" id="btn-models-save-global" class="ghost-btn sm" ${locked || state.modelSaving || policyModels.length === 0 ? 'disabled' : ''} title="将当前勾选的组合与默认项保存为新开 Session 的全局默认">设为新会话默认</button>
+          <button type="button" id="btn-models-refresh" class="ghost-btn sm">刷新渠道</button>
+          <button type="button" id="btn-models-save-global" class="ghost-btn sm" ${locked || policyModels.length === 0 ? 'disabled' : ''} title="将当前勾选的组合与默认项保存为新开 Session 的全局默认">设为新会话默认</button>
         </div>
       </div>
       ${state.modelError ? `<div class="model-err">${esc(state.modelError)}</div>` : ''}
@@ -8545,12 +8767,20 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           renderMembersList();
           renderTasksList();
           renderBoardTab();
-          renderModelsTab();
+          const lockChanged = state.lastSessionLocked !== state.sessionLocked;
+          if (state.activeTab !== 'models' || lockChanged) {
+            renderModelsTab();
+          }
+          const suppressModelReload =
+            pendingModelsSave ||
+            modelsSaveInFlight ||
+            (Date.now() < modelsEchoSuppressUntil && !lockChanged);
           if (
-            !state.sessionModels ||
-            state.modelsLoadedForConv !== state.conversationId ||
-            (res.policySig && res.policySig !== state.lastPolicySig) ||
-            state.lastSessionLocked !== state.sessionLocked
+            !suppressModelReload &&
+            (!state.sessionModels ||
+              state.modelsLoadedForConv !== state.conversationId ||
+              (res.policySig && res.policySig !== state.lastPolicySig) ||
+              lockChanged)
           ) {
             void loadModels(false);
           }
@@ -8617,6 +8847,10 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   $('tabs').addEventListener('click', (e) => {
     const btn = e.target.closest('.tab[data-tab]');
     if (!btn || btn.classList.contains('hidden')) return;
+    if (state.activeTab === 'models' && btn.dataset.tab !== 'models') {
+      void flushSessionModelSave();
+      state.modelsProviderOrder = [];
+    }
     state.activeTab = btn.dataset.tab;
     state.tabChosen = true;
     renderHeaderAndTabs();
@@ -8639,6 +8873,10 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (next < 0) return;
     e.preventDefault();
     tabs[next].focus();
+    if (state.activeTab === 'models' && tabs[next].dataset.tab !== 'models') {
+      void flushSessionModelSave();
+      state.modelsProviderOrder = [];
+    }
     state.activeTab = tabs[next].dataset.tab;
     state.tabChosen = true;
     renderHeaderAndTabs();
@@ -8772,6 +9010,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (tabBtn) {
       const tab = tabBtn.dataset.openTab;
       if (['overview', 'runs', 'members', 'graph', 'models', 'tasks', 'board'].includes(tab)) {
+        if (state.activeTab === 'models' && tab !== 'models') state.modelsProviderOrder = [];
         state.activeTab = tab;
         state.tabChosen = true;
         renderHeaderAndTabs();
@@ -8892,6 +9131,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         state.selectedBoardId = state.boardData?.boardId || state.boards[0].boardId;
       }
       state.boardAuthor = authorNode.dataset.boardAuthor || '';
+      if (state.activeTab === 'models') state.modelsProviderOrder = [];
       state.activeTab = 'board';
       state.tabChosen = true;
       renderHeaderAndTabs();
@@ -8908,6 +9148,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (tabJump) {
       const tab = tabJump.dataset.openTab;
       if (['overview', 'runs', 'members', 'graph', 'models', 'tasks', 'board'].includes(tab)) {
+        if (state.activeTab === 'models' && tab !== 'models') state.modelsProviderOrder = [];
         state.activeTab = tab;
         state.tabChosen = true;
         renderHeaderAndTabs();
@@ -9223,6 +9464,10 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
   $('btn-back').addEventListener('click', backToList);
   $('btn-model-cfg')?.addEventListener('click', () => {
+    if (state.activeTab === 'models') {
+      void flushSessionModelSave();
+      state.modelsProviderOrder = [];
+    }
     state.activeTab = state.activeTab === 'models' ? 'runs' : 'models';
     state.tabChosen = true;
     renderHeaderAndTabs();
@@ -9241,33 +9486,33 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       return;
     }
     if (e.target.closest('#btn-models-refresh')) {
-      void loadModels(true);
+      void flushSessionModelSave().then(() => loadModels(true));
       return;
     }
     if (e.target.closest('#btn-models-retry')) {
-      void loadModels(true);
+      void flushSessionModelSave().then(() => loadModels(true));
       return;
     }
     if (e.target.closest('#btn-models-save-global')) {
       const sm = state.sessionModels;
       const entries = (sm?.policy?.models || []).map((m) => ({ ...m }));
       const defKey = sm?.policy?.defaultModelKey || entries[0]?.modelKey;
-      void saveSessionModelPool(entries, defKey, true);
+      queueSessionModelSave(entries, defKey, { immediate: true, saveAsGlobalDefault: true });
       return;
     }
     const starBtn = e.target.closest('[data-default-model]');
-    if (starBtn && !state.modelSaving) {
+    if (starBtn) {
       const targetKey = starBtn.dataset.defaultModel;
       const sm = state.sessionModels;
       const entries = (sm?.policy?.models || []).map((m) => ({ ...m }));
       if (targetKey && entries.some((m) => m.modelKey === targetKey)) {
-        void saveSessionModelPool(entries, targetKey, false);
+        queueSessionModelSave(entries, targetKey, { anchorModelKey: targetKey });
       }
     }
   });
   $('models-panel')?.addEventListener('change', (e) => {
     const toggle = e.target.closest('input[data-toggle-model]');
-    if (toggle && !state.modelSaving) {
+    if (toggle) {
       const key = toggle.dataset.toggleModel;
       const sm = state.sessionModels;
       const currentEntries = (sm?.policy?.models || []).map((m) => ({ ...m }));
@@ -9286,7 +9531,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           });
         }
         const defKey = sm?.policy?.defaultModelKey || key;
-        void saveSessionModelPool(currentEntries, defKey, false);
+        queueSessionModelSave(currentEntries, defKey, { anchorModelKey: key });
       } else {
         const nextEntries = currentEntries.filter((m) => m.modelKey !== key);
         if (nextEntries.length === 0) {
@@ -9298,24 +9543,24 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           sm?.policy?.defaultModelKey && nextEntries.some((m) => m.modelKey === sm.policy.defaultModelKey)
             ? sm.policy.defaultModelKey
             : nextEntries[0].modelKey;
-        void saveSessionModelPool(nextEntries, nextDef, false);
+        queueSessionModelSave(nextEntries, nextDef, { anchorModelKey: key, uncheckedKey: key });
       }
       return;
     }
     const effortSel = e.target.closest('select[data-effort-model]');
-    if (effortSel && !state.modelSaving) {
+    if (effortSel) {
       const key = effortSel.dataset.effortModel;
       const sm = state.sessionModels;
       const currentEntries = (sm?.policy?.models || []).map((m) =>
         m.modelKey === key ? { ...m, reasoningEffort: effortSel.value } : { ...m },
       );
       const defKey = sm?.policy?.defaultModelKey || currentEntries[0]?.modelKey;
-      void saveSessionModelPool(currentEntries, defKey, false);
+      queueSessionModelSave(currentEntries, defKey, { anchorModelKey: key });
     }
   });
   $('btn-refresh').addEventListener('click', () => {
     state.runsEtag = '';
-    void loadModels(true);
+    void flushSessionModelSave().then(() => loadModels(true));
     void poll(true);
   });
   $('btn-detail-refresh').addEventListener('click', () => {
@@ -9485,6 +9730,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     state.selectMode = !state.selectMode;
     state.confirmKind = '';
     if (state.selectMode) {
+      if (state.activeTab === 'models') state.modelsProviderOrder = [];
       state.activeTab = 'runs';
       state.tabChosen = true;
     } else {

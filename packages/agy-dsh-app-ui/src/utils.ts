@@ -91,6 +91,43 @@ export function normalizeBoardChannel(raw?: string): string {
   return String(raw ?? '').trim().replace(/^#+/, '') || 'main';
 }
 
+export function computeInitialProviderOrder(
+  providers: Array<{
+    provider: string;
+    models?: Array<{ modelKey?: string; id?: string; provider?: string }>;
+  }>,
+  checkedKeys: Set<string>,
+): string[] {
+  const checked: string[] = [];
+  const rest: string[] = [];
+  for (const prov of providers) {
+    const hasChecked = (prov.models ?? []).some((m) => {
+      const key = m.modelKey || (m.provider && m.id ? `${m.provider}/${m.id}` : `${prov.provider}/${m.id ?? ''}`);
+      return checkedKeys.has(key);
+    });
+    if (hasChecked) checked.push(prov.provider);
+    else rest.push(prov.provider);
+  }
+  return [...checked, ...rest];
+}
+
+export function orderModelProviders<T extends { provider: string }>(
+  providers: T[],
+  pinnedOrder: readonly string[],
+): T[] {
+  if (pinnedOrder.length === 0) return providers.slice();
+  const rank = new Map<string, number>();
+  pinnedOrder.forEach((id, idx) => rank.set(id, idx));
+  return providers
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => {
+      const ra = rank.has(a.p.provider) ? rank.get(a.p.provider)! : Number.MAX_SAFE_INTEGER;
+      const rb = rank.has(b.p.provider) ? rank.get(b.p.provider)! : Number.MAX_SAFE_INTEGER;
+      return ra !== rb ? ra - rb : a.idx - b.idx;
+    })
+    .map((x) => x.p);
+}
+
 export interface BoardHierarchyMeta {
   projectId: string;
   projectName: string;
@@ -340,6 +377,7 @@ export interface SessionModelPolicyEntry {
 }
 
 export interface SessionModelsResponse {
+  rev?: number;
   scope: 'session' | 'global';
   conversationId: string | null;
   rootConversationId: string | null;
@@ -357,6 +395,32 @@ export interface SessionModelsResponse {
   defaults: { provider: string; model: string; modelKey?: string; reasoningEffort?: string };
   providers: ModelProviderGroup[];
   models: DeepSeekModelCapabilityItem[];
+}
+
+export function applyOptimisticModelPolicy(
+  sm: SessionModelsResponse,
+  models: SessionModelPolicyEntry[],
+  defaultModelKey: string,
+): SessionModelsResponse {
+  const nextModels = models.map((m) => ({ ...m }));
+  const defKey =
+    defaultModelKey && nextModels.some((m) => m.modelKey === defaultModelKey)
+      ? defaultModelKey
+      : nextModels[0]?.modelKey || '';
+  const defEntry = nextModels.find((m) => m.modelKey === defKey);
+  const nextDefaults = defEntry
+    ? {
+        provider: defEntry.provider,
+        model: defEntry.model,
+        modelKey: defEntry.modelKey,
+        ...(defEntry.reasoningEffort ? { reasoningEffort: defEntry.reasoningEffort } : {}),
+      }
+    : sm.defaults;
+  return {
+    ...sm,
+    policy: { ...sm.policy, defaultModelKey: defKey, models: nextModels },
+    defaults: nextDefaults,
+  };
 }
 
 export interface TimelineEventItem {

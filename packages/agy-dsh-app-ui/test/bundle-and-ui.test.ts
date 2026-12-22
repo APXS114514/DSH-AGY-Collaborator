@@ -3,11 +3,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  applyOptimisticModelPolicy,
   buildTraceItems,
   cleanPreviewText,
   cleanRunTitle,
   collectChangedFiles,
   compactTraceItems,
+  computeInitialProviderOrder,
   computeLiveActivityHeadline,
   fileBadgeInfo,
   formatBoardMessageDisplay,
@@ -21,6 +23,7 @@ import {
   isRedundantPermissionEvent,
   isTerminalTaskStatus,
   normalizeBoardChannel,
+  orderModelProviders,
   parseStructuredEventDetail,
   parseUnifiedDiff,
   renderMarkdownProse,
@@ -1010,6 +1013,71 @@ describe('@agy-dsh-collab/app-ui', () => {
       convId: 'unassigned',
       title: 'Other / Standalone Boards',
       active: false,
+    });
+  });
+
+  it('pins Models provider order so toggling checkboxes never reorders cards mid-session', () => {
+    const providers = [
+      { provider: 'prov-a', models: [{ id: 'a1' }] },
+      { provider: 'prov-b', models: [{ id: 'b1' }] },
+      { provider: 'prov-c', models: [{ id: 'c1' }] },
+    ];
+    const pinned = computeInitialProviderOrder(providers, new Set(['prov-c/c1']));
+    expect(pinned).toEqual(['prov-c', 'prov-a', 'prov-b']);
+
+    // Even after checking prov-a/a1 or unchecking prov-c/c1, pinned order holds
+    expect(orderModelProviders(providers, pinned).map((p) => p.provider)).toEqual([
+      'prov-c',
+      'prov-a',
+      'prov-b',
+    ]);
+    // Unknown newly discovered providers append in catalog order
+    const extended = [...providers, { provider: 'prov-d', models: [{ id: 'd1' }] }];
+    expect(orderModelProviders(extended, pinned).map((p) => p.provider)).toEqual([
+      'prov-c',
+      'prov-a',
+      'prov-b',
+      'prov-d',
+    ]);
+  });
+
+  it('applies optimistic model policy updates without mutating the previous snapshot', () => {
+    const prev = {
+      scope: 'session' as const,
+      conversationId: 'c1',
+      rootConversationId: 'c1',
+      policySource: 'session' as const,
+      locked: false,
+      activeCount: 0,
+      activeTaskIds: [],
+      lockReason: null,
+      policy: {
+        version: 1,
+        updatedAt: '2026-12-22T00:00:00Z',
+        defaultModelKey: 'p-a/m1',
+        models: [{ modelKey: 'p-a/m1', provider: 'p-a', model: 'm1', reasoningEffort: 'high' }],
+      },
+      defaults: { provider: 'p-a', model: 'm1', modelKey: 'p-a/m1', reasoningEffort: 'high' },
+      providers: [],
+      models: [],
+    };
+    const next = applyOptimisticModelPolicy(
+      prev,
+      [
+        { modelKey: 'p-a/m1', provider: 'p-a', model: 'm1', reasoningEffort: 'high' },
+        { modelKey: 'p-b/m2', provider: 'p-b', model: 'm2', reasoningEffort: 'max' },
+      ],
+      'p-b/m2',
+    );
+    expect(prev.policy.models).toHaveLength(1);
+    expect(prev.defaults.modelKey).toBe('p-a/m1');
+    expect(next.policy.models).toHaveLength(2);
+    expect(next.policy.defaultModelKey).toBe('p-b/m2');
+    expect(next.defaults).toEqual({
+      provider: 'p-b',
+      model: 'm2',
+      modelKey: 'p-b/m2',
+      reasoningEffort: 'max',
     });
   });
 });

@@ -757,4 +757,54 @@ describe('DshBoardTreeLogic (global Project -> Session -> Board hierarchy)', () 
     expect(appJsCode).toContain('data-open-board=');
     expect(appJsCode).toContain('data-back-board-list');
   });
+
+  it('pins Models provider order via DshBoardTreeLogic instead of re-sorting on every render', () => {
+    const treeLogic = loadBoardTreeLogic();
+    const providers = [
+      { provider: 'p-a', models: [{ modelKey: 'p-a/m1', id: 'm1' }] },
+      { provider: 'p-b', models: [{ modelKey: 'p-b/m2', id: 'm2' }] },
+      { provider: 'p-c', models: [{ modelKey: 'p-c/m3', id: 'm3' }] },
+    ];
+    const pinned = treeLogic.computeInitialProviderOrder(providers, new Set(['p-b/m2'])) as string[];
+    expect(pinned).toEqual(['p-b', 'p-a', 'p-c']);
+    const ordered = treeLogic.orderModelProviders(
+      [...providers, { provider: 'p-d', models: [] }],
+      pinned,
+    ) as Array<{ provider: string }>;
+    expect(ordered.map((p) => p.provider)).toEqual(['p-b', 'p-a', 'p-c', 'p-d']);
+
+    const appJsCode = fs.readFileSync(appJsPath, 'utf8');
+    expect(appJsCode).not.toContain('mappedProviders.filter((p) => p.hasChecked)');
+    expect(appJsCode).toContain('DshBoardTreeLogic.orderModelProviders');
+  });
+
+  it('applies optimistic model policy updates and uses debounced in-place saves in app.js', () => {
+    const treeLogic = loadBoardTreeLogic();
+    const prev = {
+      policy: {
+        version: 1,
+        updatedAt: 't0',
+        defaultModelKey: 'p-a/m1',
+        models: [{ modelKey: 'p-a/m1', provider: 'p-a', model: 'm1', reasoningEffort: 'high' }],
+      },
+      defaults: { provider: 'p-a', model: 'm1', modelKey: 'p-a/m1', reasoningEffort: 'high' },
+    };
+    const next = treeLogic.applyOptimisticModelPolicy(
+      prev,
+      [{ modelKey: 'p-b/m2', provider: 'p-b', model: 'm2', reasoningEffort: 'low' }],
+      'p-b/m2',
+    ) as typeof prev;
+    expect(prev.policy.defaultModelKey).toBe('p-a/m1');
+    expect(next.policy.defaultModelKey).toBe('p-b/m2');
+    expect(next.defaults).toEqual({
+      provider: 'p-b',
+      model: 'm2',
+      modelKey: 'p-b/m2',
+      reasoningEffort: 'low',
+    });
+
+    const appJsCode = fs.readFileSync(appJsPath, 'utf8');
+    expect(appJsCode).toContain('function queueSessionModelSave(');
+    expect(appJsCode).toContain('function syncModelsDomInPlace(');
+  });
 });

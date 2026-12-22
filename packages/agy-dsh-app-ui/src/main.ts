@@ -23,11 +23,13 @@ import {
   whaleKindOf,
 } from './whales';
 import {
+  applyOptimisticModelPolicy,
   buildTraceItems,
   cleanPreviewText,
   cleanRunTitle,
   collectChangedFiles,
   compactTraceItems,
+  computeInitialProviderOrder,
   computeLiveActivityHeadline,
   escapeHtml as esc,
   formatBoardMessageDisplay,
@@ -44,6 +46,7 @@ import {
   isRedundantPermissionEvent,
   isTerminalTaskStatus,
   normalizeBoardChannel,
+  orderModelProviders,
   parseUnifiedDiff,
   parseStructuredEventDetail,
   renderMarkdownProse,
@@ -149,6 +152,7 @@ const state = {
   modelsScopeConvId: '',
   modelsSearch: '',
   modelsCheckedOnly: false,
+  modelsProviderOrder: [] as string[],
   modelsLoading: false,
   modelSaving: false,
   modelError: undefined as string | undefined,
@@ -1016,6 +1020,11 @@ function getFilteredRuns(): RunSummary[] {
   });
 }
 
+const STAR_FILLED =
+  '<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.6 9.9 5.5l4.3.6-3.1 3 .7 4.3L8 11.4l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.6Z"/></svg>';
+const STAR_OUTLINE =
+  '<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9 9.8 5.6l4.1.6-3 2.9.7 4.1L8 11.3l-3.6 1.9.7-4.1-3-2.9 4.1-.6L8 1.9Z"/></svg>';
+
 function renderModelsTab(): string {
   const sm = state.sessionModels;
   if (!sm || !Array.isArray(sm.providers)) {
@@ -1046,14 +1055,10 @@ function renderModelsTab(): string {
     })
     .filter((prov) => prov.models.length > 0);
 
-  const orderedProviders = [
-    ...filteredProviders.filter((prov) =>
-      prov.models.some((m) => policyByKey.has(modelKeyOf(m))),
-    ),
-    ...filteredProviders.filter(
-      (prov) => !prov.models.some((m) => policyByKey.has(modelKeyOf(m))),
-    ),
-  ];
+  if (state.modelsProviderOrder.length === 0 && sm.providers.length > 0) {
+    state.modelsProviderOrder = computeInitialProviderOrder(sm.providers, new Set(policyByKey.keys()));
+  }
+  const orderedProviders = orderModelProviders(filteredProviders, state.modelsProviderOrder);
 
   const sourceHint =
     sm.scope === 'global'
@@ -1091,15 +1096,13 @@ function renderModelsTab(): string {
                 const entry = policyByKey.get(mKey);
                 const isDefault = mKey === defaultKey;
                 const rowReady = m.keyStatus !== 'missing';
-                const canToggle = !locked && !state.modelSaving && rowReady;
-                const canEdit = checked && !locked && !state.modelSaving;
+                const canToggle = !locked && rowReady;
+                const canEdit = checked && !locked;
                 const ctxK = Math.round((m.contextWindow || 1000000) / 1024);
                 const outK = Math.round((m.defaultMaxTokens || 128000) / 1000);
                 const efforts = m.reasoning?.efforts || [];
                 const curEffort = entry?.reasoningEffort || m.reasoning?.defaultEffort || 'high';
-                const starSvg = isDefault
-                  ? '<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1.6 9.9 5.5l4.3.6-3.1 3 .7 4.3L8 11.4l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.6Z"/></svg>'
-                  : '<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9 9.8 5.6l4.1.6-3 2.9.7 4.1L8 11.3l-3.6 1.9.7-4.1-3-2.9 4.1-.6L8 1.9Z"/></svg>';
+                const starSvg = isDefault ? STAR_FILLED : STAR_OUTLINE;
                 const effortControl =
                   m.supportsReasoning === false
                     ? '<span class="ag-effort-na" title="non-reasoning" aria-label="non-reasoning">—</span>'
@@ -1126,7 +1129,7 @@ function renderModelsTab(): string {
     ? `<div class="ag-models-lock-banner"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>有任务运行中，完成后可修改（当前共 ${sm.activeCount || state.runsList.filter((r) => isActiveStatus(r.status)).length} 个活跃任务）</span></div>`
     : '';
 
-  return `${lockBanner}<div class="ag-models-toolbar"><div class="ag-models-toolbar-left"><span class="ag-select"><select id="ag-models-scope" aria-label="Model pool scope"><option value="">Global Default (新会话默认池)</option>${scopeOptions}</select></span><label class="ag-models-search">${iconSearch(14)}<input id="ag-models-search" type="search" value="${esc(state.modelsSearch)}" placeholder="筛选渠道 / 模型..." aria-label="Search models" autocomplete="off"></label><button type="button" class="ag-checked-toggle${state.modelsCheckedOnly ? ' active' : ''}" data-action="models-toggle-checked" aria-pressed="${state.modelsCheckedOnly ? 'true' : 'false'}">仅看已勾选 (${policyModels.length})</button><span class="ag-models-summary">${esc(sourceHint)} · 已勾选 <strong>${policyModels.length}</strong> / ${allModels.length}</span></div><div class="ag-models-actions"><button type="button" class="ag-ghost-btn sm" data-action="models-refresh" ${state.modelSaving ? 'disabled' : ''}>刷新渠道</button>${state.modelsScopeConvId !== '' ? `<button type="button" class="ag-ghost-btn sm" data-action="models-save-global" ${locked || state.modelSaving || policyModels.length === 0 ? 'disabled' : ''} title="将当前勾选的组合与默认项保存为新开 Session 的全局默认">设为新会话默认</button>` : ''}</div></div>${state.modelToast ? `<div class="ag-models-toast">${esc(state.modelToast)}</div>` : ''}${state.modelError ? `<div class="ag-models-err">${esc(state.modelError)}</div>` : ''}<div class="ag-models-providers">${providerCards}</div>`;
+  return `${lockBanner}<div class="ag-models-toolbar"><div class="ag-models-toolbar-left"><span class="ag-select"><select id="ag-models-scope" aria-label="Model pool scope"><option value="">Global Default (新会话默认池)</option>${scopeOptions}</select></span><label class="ag-models-search">${iconSearch(14)}<input id="ag-models-search" type="search" value="${esc(state.modelsSearch)}" placeholder="筛选渠道 / 模型..." aria-label="Search models" autocomplete="off"></label><button type="button" class="ag-checked-toggle${state.modelsCheckedOnly ? ' active' : ''}" data-action="models-toggle-checked" aria-pressed="${state.modelsCheckedOnly ? 'true' : 'false'}">仅看已勾选 (${policyModels.length})</button><span class="ag-models-summary">${esc(sourceHint)} · 已勾选 <strong>${policyModels.length}</strong> / ${allModels.length}</span></div><div class="ag-models-actions"><button type="button" class="ag-ghost-btn sm" data-action="models-refresh">刷新渠道</button>${state.modelsScopeConvId !== '' ? `<button type="button" class="ag-ghost-btn sm" data-action="models-save-global" ${locked || policyModels.length === 0 ? 'disabled' : ''} title="将当前勾选的组合与默认项保存为新开 Session 的全局默认">设为新会话默认</button>` : ''}</div></div><div class="ag-models-toast${state.modelToast ? '' : ' hidden'}">${esc(state.modelToast || '')}</div>${state.modelError ? `<div class="ag-models-err">${esc(state.modelError)}</div>` : ''}<div class="ag-models-providers">${providerCards}</div>`;
 }
 
 function renderBoard(): string {
@@ -1979,6 +1982,27 @@ function computeBoardSignature(): string {
   ]);
 }
 
+function renderWithModelAnchor(anchorKey?: string): void {
+  const findRow = (): HTMLElement | null => {
+    if (!anchorKey || typeof document === 'undefined') return null;
+    const rows = root.querySelectorAll<HTMLElement>('.ag-model-row[data-model-key]');
+    for (const row of rows) {
+      if (row.dataset.modelKey === anchorKey) return row;
+    }
+    return null;
+  };
+  const beforeRow = findRow();
+  const beforeTop = beforeRow ? beforeRow.getBoundingClientRect().top : null;
+  render();
+  if (beforeTop !== null) {
+    const afterRow = findRow();
+    if (afterRow) {
+      const delta = afterRow.getBoundingClientRect().top - beforeTop;
+      if (Math.abs(delta) > 0.5 && typeof window !== 'undefined') window.scrollBy(0, delta);
+    }
+  }
+}
+
 async function loadSessionModels(refresh = false): Promise<void> {
   state.modelsLoading = true;
   if (!state.sessionModels && state.boardTab === 'models') render();
@@ -1987,6 +2011,7 @@ async function loadSessionModels(refresh = false): Promise<void> {
       ...(state.modelsScopeConvId ? { conversationId: state.modelsScopeConvId } : {}),
       ...(refresh ? { refresh: true } : {}),
     });
+    if (refresh) state.modelsProviderOrder = [];
     state.sessionModels = res;
     state.modelError = undefined;
   } catch (err) {
@@ -2001,47 +2026,165 @@ async function loadSessionModels(refresh = false): Promise<void> {
   }
 }
 
-async function saveSessionModels(
+const MODELS_SAVE_DEBOUNCE_MS = 350;
+let pendingModelsSave: {
+  models: SessionModelPolicyEntry[];
+  defaultModelKey: string;
+  saveAsGlobalDefault: boolean;
+  convId: string;
+} | null = null;
+let modelsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let modelsSaveInFlight = false;
+let modelsSaveGen = 0;
+let modelsEchoSuppressUntil = 0;
+
+function syncModelsDomInPlace(opts?: { uncheckedKey?: string; anchorKey?: string }): void {
+  const sm = state.sessionModels;
+  if (!sm || typeof document === 'undefined') return;
+  if (state.modelsCheckedOnly && opts?.uncheckedKey) {
+    renderWithModelAnchor(opts.anchorKey);
+    return;
+  }
+  const locked = isModelsLocked();
+  const policyModels = sm.policy?.models ?? [];
+  const policyByKey = new Map(policyModels.map((m) => [m.modelKey, m]));
+  const modelsByKey = new Map((sm.models ?? []).map((m) => [modelKeyOf(m), m]));
+  const defaultKey = sm.policy?.defaultModelKey || sm.defaults?.modelKey || policyModels[0]?.modelKey || '';
+
+  for (const row of root.querySelectorAll<HTMLElement>('.ag-model-row[data-model-key]')) {
+    const key = row.dataset.modelKey || '';
+    const entry = policyByKey.get(key);
+    const checked = Boolean(entry);
+    const isDef = key === defaultKey;
+    const spec = modelsByKey.get(key);
+    const rowReady = spec?.keyStatus !== 'missing';
+    row.classList.toggle('is-default', isDef);
+    const cb = row.querySelector<HTMLInputElement>('input[data-toggle-model]');
+    if (cb) {
+      cb.checked = checked;
+      cb.disabled = locked || !rowReady;
+    }
+    const sel = row.querySelector<HTMLSelectElement>('select[data-effort-model]');
+    if (sel) {
+      sel.disabled = !checked || locked;
+      const eff = entry?.reasoningEffort || spec?.reasoning?.defaultEffort || 'high';
+      if (eff && sel.value !== eff) sel.value = eff;
+    }
+    const star = row.querySelector<HTMLButtonElement>('[data-action="models-set-default"]');
+    if (star) {
+      star.disabled = !checked || locked;
+      star.classList.toggle('is-default', isDef);
+      star.title = isDef ? '当前默认首选模型' : '设为本 Session 默认首选';
+      star.innerHTML = isDef ? STAR_FILLED : STAR_OUTLINE;
+    }
+  }
+  const countEl = root.querySelector('.ag-tab[data-tab="models"] .ag-tab-count');
+  if (countEl) countEl.textContent = String(policyModels.length);
+  const checkedBtn = root.querySelector('[data-action="models-toggle-checked"]');
+  if (checkedBtn) checkedBtn.textContent = `仅看已勾选 (${policyModels.length})`;
+  const sumStrong = root.querySelector('.ag-models-summary strong');
+  if (sumStrong) sumStrong.textContent = String(policyModels.length);
+  const saveGlobalBtn = root.querySelector<HTMLButtonElement>('[data-action="models-save-global"]');
+  if (saveGlobalBtn) saveGlobalBtn.disabled = locked || policyModels.length === 0;
+  const toastEl = root.querySelector('.ag-models-toast');
+  if (toastEl) {
+    toastEl.textContent = state.modelToast || '';
+    toastEl.classList.toggle('hidden', !state.modelToast);
+  }
+  const pill = root.querySelector<HTMLButtonElement>('.ag-model-pill');
+  if (pill && sm.defaults) {
+    const p = sm.defaults.provider || 'deepseek-official';
+    const m = sm.defaults.model || 'deepseek-flash';
+    const ef = sm.defaults.reasoningEffort || '';
+    pill.title = `${p} / ${m}${ef ? ` · ${ef}` : ''}`;
+    const span = pill.querySelector('span');
+    if (span) span.textContent = formatCompactModel(p, m, ef);
+  }
+}
+
+async function flushModelsSave(): Promise<void> {
+  if (modelsSaveTimer !== null) {
+    clearTimeout(modelsSaveTimer);
+    modelsSaveTimer = null;
+  }
+  if (modelsSaveInFlight || !pendingModelsSave) return;
+  const batch = pendingModelsSave;
+  pendingModelsSave = null;
+  const sentGen = modelsSaveGen;
+  modelsSaveInFlight = true;
+  state.modelSaving = true;
+  try {
+    const res = await bridge.callTool<SessionModelsResponse>('dsh_app_set_session_models', {
+      ...(batch.convId ? { conversationId: batch.convId } : {}),
+      models: batch.models,
+      defaultModelKey: batch.defaultModelKey,
+      ...(batch.saveAsGlobalDefault ? { saveAsGlobalDefault: true } : {}),
+    });
+    if (typeof res.rev === 'number' && res.rev > state.rev) state.rev = res.rev;
+    modelsEchoSuppressUntil = Date.now() + 2000;
+    if (sentGen === modelsSaveGen && !pendingModelsSave && batch.convId === state.modelsScopeConvId) {
+      state.sessionModels = res;
+      state.modelError = undefined;
+      state.modelToast = batch.saveAsGlobalDefault
+        ? `已设为新会话默认模型池 (首选 ${res.defaults?.modelKey || batch.defaultModelKey})`
+        : `已保存 (${batch.models.length} 个可用)`;
+      syncModelsDomInPlace();
+    }
+  } catch (err) {
+    pendingModelsSave = null;
+    modelsEchoSuppressUntil = 0;
+    const msg = err instanceof Error ? err.message : String(err);
+    state.modelError = msg;
+    state.modelToast = /SESSION_LOCKED|409/.test(msg) ? '有任务运行中，完成后可修改' : undefined;
+    void loadSessionModels(false);
+  } finally {
+    modelsSaveInFlight = false;
+    state.modelSaving = false;
+    if (pendingModelsSave) void flushModelsSave();
+  }
+}
+
+function queueModelsSave(
   models: SessionModelPolicyEntry[],
   defaultModelKey: string,
-  saveAsGlobalDefault = false,
-): Promise<void> {
+  opts: {
+    immediate?: boolean;
+    saveAsGlobalDefault?: boolean;
+    anchorKey?: string;
+    uncheckedKey?: string;
+  } = {},
+): void {
   if (models.length === 0) {
     state.modelToast = '至少保留 1 个可用模型';
-    render();
+    syncModelsDomInPlace(opts);
     return;
   }
   if (state.sessionModels?.locked) {
     state.modelToast = '有任务运行中，完成后可修改';
-    render();
+    syncModelsDomInPlace(opts);
     return;
   }
-  state.modelSaving = true;
-  state.modelToast = undefined;
-  render();
-  try {
-    const res = await bridge.callTool<SessionModelsResponse>('dsh_app_set_session_models', {
-      ...(state.modelsScopeConvId ? { conversationId: state.modelsScopeConvId } : {}),
-      models,
-      defaultModelKey,
-      ...(saveAsGlobalDefault ? { saveAsGlobalDefault: true } : {}),
-    });
-    state.sessionModels = res;
-    state.modelError = undefined;
-    state.modelToast = saveAsGlobalDefault
-      ? `已设为新会话默认模型池 (首选 ${res.defaults?.modelKey || defaultModelKey})`
-      : `模型池已更新 (${models.length} 个可用)`;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    state.modelError = msg;
-    if (/SESSION_LOCKED|409/.test(msg)) {
-      state.modelToast = '有任务运行中，完成后可修改';
-      void loadSessionModels(false);
-    }
-  } finally {
-    state.modelSaving = false;
-    render();
+  if (state.sessionModels) {
+    state.sessionModels = applyOptimisticModelPolicy(state.sessionModels, models, defaultModelKey);
   }
+  modelsSaveGen += 1;
+  pendingModelsSave = {
+    models: models.map((m) => ({ ...m })),
+    defaultModelKey: state.sessionModels?.policy?.defaultModelKey || defaultModelKey,
+    saveAsGlobalDefault: Boolean(
+      (pendingModelsSave?.convId === state.modelsScopeConvId && pendingModelsSave.saveAsGlobalDefault) ||
+        opts.saveAsGlobalDefault,
+    ),
+    convId: state.modelsScopeConvId,
+  };
+  state.modelToast = '保存中…';
+  syncModelsDomInPlace(opts);
+  if (modelsSaveTimer !== null) {
+    clearTimeout(modelsSaveTimer);
+    modelsSaveTimer = null;
+  }
+  if (opts.immediate) void flushModelsSave();
+  else modelsSaveTimer = setTimeout(() => void flushModelsSave(), MODELS_SAVE_DEBOUNCE_MS);
 }
 
 async function loadBoard(cwd?: string, silent = false): Promise<void> {
@@ -2281,6 +2424,10 @@ root.addEventListener('click', (e) => {
     case 'board-tab': {
       const tab = target.dataset.tab as typeof state.boardTab;
       if (tab) {
+        if (state.boardTab === 'models' && tab !== 'models') {
+          void flushModelsSave();
+          state.modelsProviderOrder = [];
+        }
         state.boardTab = tab;
         if (tab === 'models') {
           render();
@@ -2322,12 +2469,16 @@ root.addEventListener('click', (e) => {
       render();
       break;
     case 'toggle-model-menu':
+      if (state.boardTab === 'models') {
+        void flushModelsSave();
+        state.modelsProviderOrder = [];
+      }
       state.boardTab = state.boardTab === 'models' ? 'runs' : 'models';
       if (state.boardTab === 'models') void loadSessionModels(false);
       render();
       break;
     case 'models-refresh':
-      void loadSessionModels(true);
+      void flushModelsSave().then(() => loadSessionModels(true));
       break;
     case 'models-toggle-checked':
       state.modelsCheckedOnly = !state.modelsCheckedOnly;
@@ -2336,18 +2487,23 @@ root.addEventListener('click', (e) => {
     case 'models-save-global': {
       const sm = state.sessionModels;
       const entries = (sm?.policy?.models ?? []).map((m) => ({ ...m }));
-      void saveSessionModels(entries, sm?.policy?.defaultModelKey || entries[0]?.modelKey || '', true);
+      queueModelsSave(entries, sm?.policy?.defaultModelKey || entries[0]?.modelKey || '', {
+        immediate: true,
+        saveAsGlobalDefault: true,
+      });
       break;
     }
     case 'models-set-default': {
       const key = target.dataset.modelKey;
       const sm = state.sessionModels;
       const entries = (sm?.policy?.models ?? []).map((m) => ({ ...m }));
-      if (key && entries.some((m) => m.modelKey === key)) void saveSessionModels(entries, key);
+      if (key && entries.some((m) => m.modelKey === key)) {
+        queueModelsSave(entries, key, { anchorKey: key });
+      }
       break;
     }
     case 'refresh-board':
-      void loadSessionModels(true);
+      void flushModelsSave().then(() => loadSessionModels(true));
       void loadBoard(state.cwdFilter || undefined);
       break;
     case 'toggle-select':
@@ -2701,13 +2857,13 @@ root.addEventListener('change', (e) => {
                 : 'off',
           });
         }
-        void saveSessionModels(current, sm?.policy?.defaultModelKey || key);
+        queueModelsSave(current, sm?.policy?.defaultModelKey || key, { anchorKey: key });
       } else {
         const next = current.filter((m) => m.modelKey !== key);
         if (next.length === 0) {
           el.checked = true;
           state.modelToast = '至少保留 1 个可用模型';
-          render();
+          syncModelsDomInPlace({ anchorKey: key });
           return;
         }
         const existingDefault = sm?.policy?.defaultModelKey || '';
@@ -2715,7 +2871,7 @@ root.addEventListener('change', (e) => {
           existingDefault && next.some((m) => m.modelKey === existingDefault)
             ? existingDefault
             : next[0]!.modelKey;
-        void saveSessionModels(next, defKey);
+        queueModelsSave(next, defKey, { anchorKey: key, uncheckedKey: key });
       }
       return;
     }
@@ -2726,7 +2882,7 @@ root.addEventListener('change', (e) => {
     const entries = (sm?.policy?.models ?? []).map((m) =>
       m.modelKey === key ? { ...m, reasoningEffort: el.value } : { ...m },
     );
-    void saveSessionModels(entries, sm?.policy?.defaultModelKey || entries[0]?.modelKey || '');
+    queueModelsSave(entries, sm?.policy?.defaultModelKey || entries[0]?.modelKey || '', { anchorKey: key });
     return;
   }
   if (el?.id === 'ag-status-filter' && el instanceof HTMLSelectElement) {
@@ -2746,11 +2902,15 @@ root.addEventListener('change', (e) => {
     state.boardChannel = el.value;
     void loadSelectedBoard().then(() => render());
   } else if (el?.id === 'ag-models-scope' && el instanceof HTMLSelectElement) {
-    state.modelsScopeConvId = el.value;
-    state.sessionModels = undefined;
-    state.modelError = undefined;
-    state.modelToast = undefined;
-    void loadSessionModels(false);
+    const nextScope = el.value;
+    void flushModelsSave().then(() => {
+      state.modelsScopeConvId = nextScope;
+      state.modelsProviderOrder = [];
+      state.sessionModels = undefined;
+      state.modelError = undefined;
+      state.modelToast = undefined;
+      void loadSessionModels(false);
+    });
   }
 });
 
@@ -2785,7 +2945,13 @@ async function runEventWaitLoop(): Promise<void> {
           } else if (state.mode === 'board' && !state.confirmKind) {
             await loadBoard(state.cwdFilter || undefined, true);
           }
-          if (state.mode === 'board' && state.boardTab === 'models') {
+          if (
+            state.mode === 'board' &&
+            state.boardTab === 'models' &&
+            !pendingModelsSave &&
+            !modelsSaveInFlight &&
+            Date.now() >= modelsEchoSuppressUntil
+          ) {
             await loadSessionModels(false);
           }
         }

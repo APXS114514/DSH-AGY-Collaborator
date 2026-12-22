@@ -588,6 +588,7 @@ export function createSidecarApi(options: { collabHome?: string; userDshHome?: s
         conversationId: conversationId || null,
         rootConversationId: rootConvId || null,
         policySource,
+        policySig: getSessionPolicySignature(rootConvId, collabHome),
         locked: lockState.locked,
         activeCount: lockState.activeCount,
         activeTaskIds: lockState.activeTaskIds,
