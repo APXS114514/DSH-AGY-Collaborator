@@ -194,17 +194,32 @@ export function createSidecarApi(options: { collabHome?: string; userDshHome?: s
       const sliced = runs.slice(0, 100);
       const { members, teamTasks } = flattenMembersAndTasks(sliced);
 
-      const allBoards = listBoards(collabHome);
+      const allBoards = resolver.resolveBoards(
+        listBoards(collabHome),
+        resolved.runs,
+        resolved.sessions,
+        collabHome,
+      );
       const sessionPlan = loadSessionPlan(rootResolved.rootConversationId, collabHome);
       const scopedBoardIds = new Set(scopedRuns.map((r) => r.boardId).filter(Boolean));
       const lineageSet = new Set(resolved.lineageIds);
-      const boards = conversationId
+      let boards = conversationId
         ? allBoards.filter(
             (b) =>
               scopedBoardIds.has(b.boardId) ||
+              Boolean(b.agyConversationId && lineageSet.has(b.agyConversationId)) ||
               b.members.some((m) => m.conversationId && lineageSet.has(m.conversationId)),
           )
         : allBoards;
+      if (cwdFilter) {
+        const resolvedFilter = path.resolve(cwdFilter).toLowerCase();
+        const filteredBoardIds = new Set(runs.map((r) => r.boardId).filter(Boolean));
+        boards = boards.filter(
+          (b) =>
+            filteredBoardIds.has(b.boardId) ||
+            Boolean(b.cwd && path.resolve(b.cwd).toLowerCase() === resolvedFilter),
+        );
+      }
 
       return {
         unchanged: false as const,
@@ -240,17 +255,23 @@ export function createSidecarApi(options: { collabHome?: string; userDshHome?: s
         return { unchanged: true as const, etag: sig };
       }
 
-      const allBoards = listBoards(collabHome);
+      const resolved = resolver.resolveRuns(listRunEntries({ limit: 200 }, collabHome), {
+        scopeConversationId: conversationId || undefined,
+      });
+      const allBoards = resolver.resolveBoards(
+        listBoards(collabHome),
+        resolved.runs,
+        resolved.sessions,
+        collabHome,
+      );
       let boards = allBoards;
       if (conversationId) {
-        const resolved = resolver.resolveRuns(listRunEntries({ limit: 200 }, collabHome), {
-          scopeConversationId: conversationId,
-        });
         const scopedBoardIds = new Set(resolved.scopedRuns.map((r) => r.boardId).filter(Boolean));
         const lineageSet = new Set(resolved.lineageIds);
         boards = allBoards.filter(
           (b) =>
             scopedBoardIds.has(b.boardId) ||
+            Boolean(b.agyConversationId && lineageSet.has(b.agyConversationId)) ||
             b.members.some((m) => m.conversationId && lineageSet.has(m.conversationId)),
         );
       }

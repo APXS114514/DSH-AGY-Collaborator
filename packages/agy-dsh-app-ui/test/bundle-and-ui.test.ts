@@ -20,9 +20,11 @@ import {
   isGlobReadEvent,
   isRedundantPermissionEvent,
   isTerminalTaskStatus,
+  normalizeBoardChannel,
   parseStructuredEventDetail,
   parseUnifiedDiff,
   renderMarkdownProse,
+  resolveBoardHierarchyMeta,
   resolveWorkspaceFilePath,
   summarizeExploreGroup,
   toFileUri,
@@ -122,6 +124,9 @@ describe('@agy-dsh-collab/app-ui', () => {
     expect(html).toContain('ag-tl-mid-btn');
     expect(html).toContain('toggle-trace-show-all');
     expect(html).toContain('toggle-thought-group');
+    expect(html).toContain('open-board');
+    expect(html).toContain('back-board-list');
+    expect(html).toContain('ag-board-breadcrumb');
     expect(html).not.toContain('ag-model-popover');
   });
 
@@ -922,5 +927,89 @@ describe('@agy-dsh-collab/app-ui', () => {
     expect(failedJson.isLive).toBe(false);
     expect(failedJson.actionText).toBe('HTTP 403 · 用户额度不足');
     expect(failedJson.actionText).not.toContain('request_id');
+  });
+
+  it('normalizes board channels and resolves global Board hierarchy metadata with fallbacks', () => {
+    expect(normalizeBoardChannel('#main')).toBe('main');
+    expect(normalizeBoardChannel('##dev')).toBe('dev');
+    expect(normalizeBoardChannel('')).toBe('main');
+    expect(formatBoardMessageDisplay({ channel: '#main', body: 'hi' }, 1).showChannel).toBe(false);
+
+    const direct = resolveBoardHierarchyMeta(
+      {
+        boardId: 'pve-audit',
+        messageCount: 3,
+        lastSeq: 3,
+        channels: ['main'],
+        activeHelpCount: 0,
+        members: [{ name: 'w1', kind: 'dsh', status: 'active' }],
+        cwd: 'D:\\Work\\测试项目\\demo-app',
+        agyConversationId: 'conv-1',
+        agyConversationTitle: 'Audit Session',
+        agyProjectId: 'proj-1',
+        agyProjectName: 'Demo Project',
+      },
+      [],
+      [],
+      [],
+    );
+    expect(direct).toEqual({
+      projectId: 'proj-1',
+      projectName: 'Demo Project',
+      convId: 'conv-1',
+      title: 'Audit Session',
+      cwd: 'D:\\Work\\测试项目\\demo-app',
+      active: true,
+    });
+
+    const fromRun = resolveBoardHierarchyMeta(
+      {
+        boardId: 'fallback-board',
+        messageCount: 1,
+        lastSeq: 1,
+        channels: ['main'],
+        activeHelpCount: 1,
+        members: [],
+      },
+      [
+        {
+          taskId: 't1',
+          title: 'Run',
+          cwd: 'E:\\Projects\\alpha-app',
+          boardId: 'fallback-board',
+          agyConversationId: 'conv-2',
+          status: 'COMPLETED',
+          durationMs: 1000,
+        },
+      ],
+      [{ conversationId: 'conv-2', title: 'Alpha Session', updatedAt: '', activeCount: 0, runCount: 1, memberCount: 1, runIds: ['t1'] }],
+      [],
+    );
+    expect(fromRun.projectId).toBe('ws:e:/projects/alpha-app');
+    expect(fromRun.projectName).toBe('alpha-app');
+    expect(fromRun.convId).toBe('conv-2');
+    expect(fromRun.title).toBe('Alpha Session');
+    expect(fromRun.active).toBe(true);
+
+    const orphan = resolveBoardHierarchyMeta(
+      {
+        boardId: 'orphan',
+        messageCount: 0,
+        lastSeq: 0,
+        channels: ['main'],
+        activeHelpCount: 0,
+        members: [],
+      },
+      [],
+      [],
+      [],
+    );
+    expect(orphan).toMatchObject({
+      projectId: 'unassigned',
+      projectName: 'Other / Unassigned',
+      convId: 'unassigned',
+      title: 'Other / Standalone Boards',
+      active: false,
+    });
   });
 });

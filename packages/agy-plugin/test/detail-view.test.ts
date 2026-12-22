@@ -652,3 +652,109 @@ describe('Cross-platform parity: @agy-dsh-collab/shared/ui-logic vs dsh_board/ap
     expect(appJsCode).not.toContain("memberAvatarTileHtml(m.author, m.authorKind || 'worker'");
   });
 });
+
+describe('DshBoardTreeLogic (global Project -> Session -> Board hierarchy)', () => {
+  function loadBoardTreeLogic(): Record<string, (...args: any[]) => any> {
+    const source = fs.readFileSync(appJsPath, 'utf8');
+    const sandbox: Record<string, unknown> = {};
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(source, sandbox, { filename: 'app.js' });
+    const mod = (sandbox.globalThis as { __DSH_BOARD_TREE_LOGIC__?: Record<string, (...args: any[]) => any> })
+      .__DSH_BOARD_TREE_LOGIC__;
+    if (!mod) throw new Error('DshBoardTreeLogic was not exported to globalThis.__DSH_BOARD_TREE_LOGIC__');
+    return mod;
+  }
+
+  it('normalizes legacy #main channels, filters boards, and builds ordered hierarchy tree', () => {
+    const treeLogic = loadBoardTreeLogic();
+    expect(treeLogic.normalizeBoardChannel('#main')).toBe('main');
+    expect(treeLogic.normalizeBoardChannel('##ops')).toBe('ops');
+    expect(treeLogic.normalizeBoardChannel('')).toBe('main');
+
+    const projects = [
+      { projectId: 'p1', projectName: 'Alpha' },
+      { projectId: 'p2', projectName: 'Beta' },
+    ];
+    const sessions = [
+      { conversationId: 's1', title: 'First Session', projectId: 'p1' },
+      { conversationId: 's2', title: 'Second Session', projectId: 'p2' },
+    ];
+    const boards = [
+      {
+        boardId: 'alpha-b1',
+        messageCount: 4,
+        activeHelpCount: 1,
+        updatedAt: '2026-12-22T01:00:00Z',
+        cwd: 'D:\\Work\\alpha-repo',
+        agyConversationId: 's1',
+        agyConversationTitle: 'First Session',
+        agyProjectId: 'p1',
+        agyProjectName: 'Alpha',
+        members: [{ name: 'worker-a', status: 'needs_assistance' }],
+      },
+      {
+        boardId: 'alpha-b2',
+        messageCount: 2,
+        activeHelpCount: 0,
+        updatedAt: '2026-12-22T02:00:00Z',
+        cwd: 'D:\\Work\\alpha-repo',
+        agyConversationId: 's1',
+        agyConversationTitle: 'First Session',
+        agyProjectId: 'p1',
+        agyProjectName: 'Alpha',
+        members: [{ name: 'worker-b', status: 'completed' }],
+      },
+      {
+        boardId: 'beta-b1',
+        messageCount: 7,
+        activeHelpCount: 0,
+        updatedAt: '2026-12-22T03:00:00Z',
+        cwd: 'E:\\Projects\\beta-repo',
+        agyConversationId: 's2',
+        agyConversationTitle: 'Second Session',
+        agyProjectId: 'p2',
+        agyProjectName: 'Beta',
+        members: [{ name: 'reviewer', status: 'active' }],
+      },
+      {
+        boardId: 'orphan-board',
+        messageCount: 1,
+        activeHelpCount: 0,
+        updatedAt: '2026-12-20T00:00:00Z',
+        members: [],
+      },
+    ];
+
+    const tree = treeLogic.buildGlobalBoardTree(boards, [], sessions, projects) as {
+      projects: Array<{
+        id: string;
+        name: string;
+        boardCount: number;
+        messageCount: number;
+        helpCount: number;
+        sessions: Array<{ id: string; boards: Array<{ boardId: string }> }>;
+      }>;
+    };
+    expect(tree.projects.map((p) => p.id)).toEqual(['p1', 'p2', 'unassigned']);
+    expect(tree.projects[0]).toMatchObject({ boardCount: 2, messageCount: 6, helpCount: 1 });
+    expect(tree.projects[0]!.sessions[0]!.boards.map((b) => b.boardId)).toEqual(['alpha-b2', 'alpha-b1']);
+
+    const filtered = treeLogic.filterBoards(boards, 'reviewer', '', [], sessions, projects) as Array<{
+      boardId: string;
+    }>;
+    expect(filtered.map((b) => b.boardId)).toEqual(['beta-b1']);
+
+    const byWs = treeLogic.filterBoards(boards, '', 'D:\\Work\\alpha-repo', [], sessions, projects) as Array<{
+      boardId: string;
+    }>;
+    expect(byWs.map((b) => b.boardId).sort()).toEqual(['alpha-b1', 'alpha-b2']);
+
+    // Static check: global mode gates behind directory while session scope stays direct
+    const appJsCode = fs.readFileSync(appJsPath, 'utf8');
+    expect(appJsCode).toContain("if (state.scope === 'global' && !state.selectedBoardId)");
+    expect(appJsCode).toContain("state.scope === 'session' ? state.boards[0].boardId : ''");
+    expect(appJsCode).toContain('data-open-board=');
+    expect(appJsCode).toContain('data-back-board-list');
+  });
+});

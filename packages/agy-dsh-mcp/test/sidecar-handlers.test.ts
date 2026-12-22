@@ -10,7 +10,9 @@ import {
   emptyTokenUsage,
   getSessionPlanSignature,
   notifyCollabChange,
+  postBoardMessage,
   saveSessionPlan,
+  upsertBoardMember,
   upsertRunEntry,
 } from '@agy-dsh-collab/shared';
 import { createSidecarApi } from '../src/sidecar-handlers.js';
@@ -659,5 +661,113 @@ describe('createSidecarApi', () => {
     expect(clearedPlanSnap.status).toBe(200);
     expect(clearedPlanSnap.body.plan).toBeNull();
     expect(clearedPlanSnap.body.planSig).toBe(`${convId}|missing`);
+  });
+
+  it('enriches BoardSummary with project, session, and cwd metadata from runs, plan.json, and members, and filters by cwd', async () => {
+    const convRun = 'conv-board-run-1';
+    const convPlan = 'conv-board-plan-2';
+    const convMem = 'conv-board-mem-3';
+
+    await upsertRunEntry(
+      {
+        taskId: 'task_b1',
+        title: 'Run linked to board',
+        prompt: 'board work',
+        cwd: ws1,
+        dshSessionId: 'sess_b1',
+        childSessionIds: [],
+        provider: 'deepseek-official',
+        model: 'deepseek-flash',
+        agyConversationId: convRun,
+        agyConversationTitle: 'Alpha Session',
+        agyProjectId: 'proj-alpha',
+        agyProjectName: 'Alpha Project',
+        boardId: 'board-run',
+        status: 'COMPLETED',
+        createdAt: '2026-12-03T01:00:00.000Z',
+        updatedAt: '2026-12-03T01:01:00.000Z',
+        durationMs: 1200,
+        stats: { exploredFiles: 0, commandsRun: 0, editedFiles: 0, thoughts: 0, subagents: 0 },
+        changedFiles: [],
+        usage: emptyTokenUsage(),
+      },
+      collabHome,
+    );
+    postBoardMessage(
+      {
+        boardId: 'board-run',
+        author: 'worker-1',
+        authorKind: 'dsh',
+        taskId: 'task_b1',
+        channel: '#main',
+        body: 'run-linked message',
+      },
+      collabHome,
+    );
+
+    await saveSessionPlan(
+      convPlan,
+      {
+        title: 'Plan Only Session',
+        goal: { title: 'Goal' },
+        boardId: 'board-plan',
+      },
+      collabHome,
+    );
+    postBoardMessage(
+      {
+        boardId: 'board-plan',
+        author: 'boss',
+        authorKind: 'boss',
+        channel: 'main',
+        body: 'plan-linked message',
+      },
+      collabHome,
+    );
+
+    upsertBoardMember(
+      'board-mem',
+      {
+        name: 'mem-only',
+        kind: 'dsh',
+        conversationId: convMem,
+        channel: 'main',
+        status: 'active',
+      },
+      collabHome,
+    );
+
+    const api = createSidecarApi({ collabHome });
+    const allSnap = api.listRunsSnapshot({}) as {
+      boards: Array<{
+        boardId: string;
+        cwd?: string;
+        agyProjectId?: string;
+        agyProjectName?: string;
+        agyConversationId?: string;
+        agyConversationTitle?: string;
+        channels: string[];
+      }>;
+    };
+    const byId = new Map(allSnap.boards.map((b) => [b.boardId, b]));
+    expect(byId.get('board-run')).toMatchObject({
+      cwd: ws1,
+      agyProjectId: 'proj-alpha',
+      agyProjectName: 'Alpha Project',
+      agyConversationId: convRun,
+      agyConversationTitle: 'Alpha Session',
+      channels: ['main'],
+    });
+    expect(byId.get('board-plan')?.agyConversationId).toBe(convPlan);
+    expect(byId.get('board-mem')?.agyConversationId).toBe(convMem);
+
+    const filteredWs1 = api.listRunsSnapshot({ cwd: ws1 }) as { boards: Array<{ boardId: string }> };
+    expect(filteredWs1.boards.map((b) => b.boardId)).toEqual(['board-run']);
+
+    const filteredWs2 = api.listRunsSnapshot({ cwd: ws2 }) as { boards: Array<{ boardId: string }> };
+    expect(filteredWs2.boards).toEqual([]);
+
+    const boardsOnly = api.listBoardsSnapshot({}) as { boards: Array<{ boardId: string; agyProjectId?: string }> };
+    expect(boardsOnly.boards.find((b) => b.boardId === 'board-run')?.agyProjectId).toBe('proj-alpha');
   });
 });

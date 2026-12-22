@@ -194,6 +194,11 @@ export interface BoardSummary {
   activeHelpCount: number;
   members: BoardMember[];
   updatedAt: string;
+  cwd?: string;
+  agyConversationId?: string;
+  agyConversationTitle?: string;
+  agyProjectId?: string;
+  agyProjectName?: string;
 }
 
 export interface ChangedFileSummary {

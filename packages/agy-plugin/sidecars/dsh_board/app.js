@@ -2239,6 +2239,171 @@ const DshWhaleLogic = (() => {
 })();
 if (typeof globalThis !== 'undefined') globalThis.__DSH_WHALE_LOGIC__ = DshWhaleLogic;
 
+const DshBoardTreeLogic = (() => {
+  function normalizeBoardChannel(raw) {
+    return String(raw ?? '').trim().replace(/^#+/, '') || 'main';
+  }
+
+  function wsShort(cwd) {
+    const cleaned = String(cwd ?? '').trim().replace(/[\\/]+$/, '');
+    if (!cleaned) return '';
+    const parts = cleaned.split(/[\\/]/);
+    return parts[parts.length - 1] || cleaned;
+  }
+
+  function normPathKey(cwd) {
+    return String(cwd ?? '').trim().replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+  }
+
+  function resolveBoardMeta(board, runs, sessions, projects) {
+    const rList = Array.isArray(runs) ? runs : [];
+    const sList = Array.isArray(sessions) ? sessions : [];
+    const pList = Array.isArray(projects) ? projects : [];
+    const matchedRun = rList.find((r) => r && r.boardId === board?.boardId) || null;
+    const cwd = String(board?.cwd || matchedRun?.cwd || '').trim();
+    const convId =
+      String(board?.agyConversationId || matchedRun?.rootConversationId || matchedRun?.agyConversationId || '').trim() ||
+      'unassigned';
+    const sessObj = convId !== 'unassigned' ? sList.find((s) => s && s.conversationId === convId) : null;
+    const title =
+      convId === 'unassigned'
+        ? 'Other / Standalone Boards'
+        : String(
+            board?.agyConversationTitle ||
+              sessObj?.title ||
+              matchedRun?.agyConversationTitle ||
+              `Session ${convId.slice(0, 8)}`,
+          ).trim();
+
+    let projectId =
+      String(board?.agyProjectId || matchedRun?.agyProjectId || sessObj?.projectId || '').trim() || 'unassigned';
+    const projObj = projectId !== 'unassigned' ? pList.find((p) => p && p.projectId === projectId) : null;
+    let projectName =
+      projectId === 'unassigned'
+        ? 'Other / Unassigned'
+        : String(
+            board?.agyProjectName ||
+              matchedRun?.agyProjectName ||
+              sessObj?.projectName ||
+              projObj?.projectName ||
+              `Project ${projectId.slice(0, 8)}`,
+          ).trim();
+    if (projectId === 'unassigned' && cwd) {
+      projectId = `ws:${normPathKey(cwd)}`;
+      projectName = wsShort(cwd) || cwd;
+    }
+    const members = Array.isArray(board?.members) ? board.members : [];
+    const helpCount = Number(board?.activeHelpCount) || 0;
+    const active =
+      helpCount > 0 || members.some((m) => m && (m.status === 'active' || m.status === 'needs_assistance'));
+    return { projectId, projectName, convId, title, cwd, active, helpCount };
+  }
+
+  function filterBoards(boards, query, workspace, runs, sessions, projects) {
+    const list = Array.isArray(boards) ? boards.filter(Boolean) : [];
+    const q = String(query ?? '').trim().toLowerCase();
+    const wsKey = workspace ? normPathKey(workspace) : '';
+    return list.filter((b) => {
+      const meta = resolveBoardMeta(b, runs, sessions, projects);
+      if (wsKey && normPathKey(meta.cwd) !== wsKey) return false;
+      if (q) {
+        const memNames = (Array.isArray(b.members) ? b.members : []).map((m) => m?.name || '').join(' ');
+        const hay = `${b.boardId || ''} ${meta.projectName} ${meta.title} ${meta.cwd} ${memNames}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function buildGlobalBoardTree(boards, runs, sessions, projects, opts = {}) {
+    const filtered = filterBoards(boards, opts.query, opts.workspace, runs, sessions, projects);
+    const pOrder = [];
+    for (const p of Array.isArray(projects) ? projects : []) {
+      if (p?.projectId && !pOrder.includes(p.projectId)) pOrder.push(p.projectId);
+    }
+    const sOrder = [];
+    for (const s of Array.isArray(sessions) ? sessions : []) {
+      if (s?.conversationId && !sOrder.includes(s.conversationId)) sOrder.push(s.conversationId);
+    }
+
+    const projMap = new Map();
+    for (const b of filtered) {
+      const meta = resolveBoardMeta(b, runs, sessions, projects);
+      let pg = projMap.get(meta.projectId);
+      if (!pg) {
+        pg = {
+          id: meta.projectId,
+          name: meta.projectName,
+          activeCount: 0,
+          helpCount: 0,
+          boardCount: 0,
+          messageCount: 0,
+          sessionsMap: new Map(),
+        };
+        projMap.set(meta.projectId, pg);
+      }
+      let sg = pg.sessionsMap.get(meta.convId);
+      if (!sg) {
+        sg = {
+          id: meta.convId,
+          name: meta.title,
+          activeCount: 0,
+          helpCount: 0,
+          boardCount: 0,
+          messageCount: 0,
+          boards: [],
+        };
+        pg.sessionsMap.set(meta.convId, sg);
+      }
+      const msgCount = Number(b.messageCount) || 0;
+      const helpCount = Number(b.activeHelpCount) || 0;
+      pg.boardCount += 1;
+      pg.messageCount += msgCount;
+      pg.helpCount += helpCount;
+      if (meta.active) pg.activeCount += 1;
+      sg.boardCount += 1;
+      sg.messageCount += msgCount;
+      sg.helpCount += helpCount;
+      if (meta.active) sg.activeCount += 1;
+      sg.boards.push({ ...b, _meta: meta });
+    }
+
+    const idxOf = (arr, id) => {
+      if (id === 'unassigned') return Number.MAX_SAFE_INTEGER;
+      const i = arr.indexOf(id);
+      return i === -1 ? Number.MAX_SAFE_INTEGER - 1 : i;
+    };
+
+    const orderedProjects = [...projMap.values()]
+      .sort((a, b) => idxOf(pOrder, a.id) - idxOf(pOrder, b.id) || a.name.localeCompare(b.name))
+      .map((pg) => ({
+        id: pg.id,
+        name: pg.name,
+        activeCount: pg.activeCount,
+        helpCount: pg.helpCount,
+        boardCount: pg.boardCount,
+        messageCount: pg.messageCount,
+        sessions: [...pg.sessionsMap.values()]
+          .sort((a, b) => idxOf(sOrder, a.id) - idxOf(sOrder, b.id) || a.name.localeCompare(b.name))
+          .map((sg) => ({
+            ...sg,
+            boards: sg.boards.sort((a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0)),
+          })),
+      }));
+
+    return { projects: orderedProjects };
+  }
+
+  return {
+    normalizeBoardChannel,
+    wsShort,
+    resolveBoardMeta,
+    filterBoards,
+    buildGlobalBoardTree,
+  };
+})();
+if (typeof globalThis !== 'undefined') globalThis.__DSH_BOARD_TREE_LOGIC__ = DshBoardTreeLogic;
+
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 (() => {
   const LONG_POLL_MS = 25000;
@@ -2282,6 +2447,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     selectedBoardId: '',
     boardChannel: '',
     boardSearch: '',
+    boardDirSearch: '',
     boardAuthor: '',
     boardFollow: true,
     boardLastSeq: 0,
@@ -6082,12 +6248,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
   function renderBoardFlowGraph() {
     const activeSummary = state.boards.find((b) => b.boardId === state.selectedBoardId) || state.boards[0] || null;
+    const targetBoardId = state.selectedBoardId || activeSummary?.boardId || '';
     const data =
-      state.boardData && (!state.boardData.boardId || state.boardData.boardId === state.selectedBoardId)
+      state.boardData && (!state.boardData.boardId || state.boardData.boardId === targetBoardId)
         ? state.boardData
         : null;
     if (!data) {
-      return `<div class="feed-empty"><div class="feed-empty-title">Loading board flow…</div><div>Reading ${esc(state.selectedBoardId || 'board')} messages and mentions.</div></div>`;
+      return `<div class="feed-empty"><div class="feed-empty-title">Loading board flow…</div><div>Reading ${esc(targetBoardId || 'board')} messages and mentions.</div></div>`;
     }
     const members = data.members && data.members.length ? data.members : activeSummary?.members || [];
     const msgs = Array.isArray(data.messages) ? data.messages : [];
@@ -6829,7 +6996,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const latestBtn = $('btn-board-latest');
     if (latestBtn) {
       const hasMsgs = (state.boardData?.messages?.length || 0) > 0;
-      const show = state.mode === 'list' && state.activeTab === 'board' && !state.boardFollow && hasMsgs;
+      const inDetail = state.scope !== 'global' || Boolean(state.selectedBoardId);
+      const show = state.mode === 'list' && state.activeTab === 'board' && inDetail && !state.boardFollow && hasMsgs;
       latestBtn.classList.toggle('hidden', !show);
     }
   }
@@ -6888,6 +7056,105 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       return;
     }
 
+    if (state.scope === 'global' && !state.selectedBoardId) {
+      controlsEl.innerHTML = '';
+      const focusDirSearch = document.activeElement?.id === 'b-dir-search';
+      const dirSelStart = focusDirSearch ? document.activeElement.selectionStart : null;
+      const dirSelEnd = focusDirSearch ? document.activeElement.selectionEnd : null;
+      toolbarEl.innerHTML = `
+        <label class="search board-search">
+          <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></svg>
+          <input id="b-dir-search" type="search" value="${esc(state.boardDirSearch)}" placeholder="Search workspaces, sessions, or boards" aria-label="Search boards" autocomplete="off">
+        </label>
+      `;
+      if (focusDirSearch) {
+        const inp = $('b-dir-search');
+        if (inp) {
+          inp.focus();
+          if (dirSelStart !== null && dirSelEnd !== null) {
+            try { inp.setSelectionRange(dirSelStart, dirSelEnd); } catch {}
+          }
+        }
+      }
+      const tree = DshBoardTreeLogic.buildGlobalBoardTree(
+        state.boards,
+        state.runs,
+        state.sessions,
+        state.projects,
+        { query: state.boardDirSearch },
+      );
+      if (tree.projects.length === 0) {
+        feedEl.innerHTML = `<div class="feed-empty"><div class="feed-empty-title">No matching boards</div><div>Try a different search query.</div></div>`;
+        updateBoardFollowUi();
+        return;
+      }
+      feedEl.innerHTML = tree.projects
+        .map((pg) => {
+          const pCollapsed = state.collapsedProjects.has(pg.id);
+          const sessionHtml = pg.sessions
+            .map((sg) => {
+              const sCollapsed = state.collapsedSessions.has(sg.id);
+              const boardRows = sg.boards
+                .map((b) => {
+                  const meta = b._meta || DshBoardTreeLogic.resolveBoardMeta(b, state.runs, state.sessions, state.projects);
+                  const wsShort = meta.cwd ? DshBoardTreeLogic.wsShort(meta.cwd) : '';
+                  const showWs = Boolean(wsShort && wsShort.toLowerCase() !== pg.name.toLowerCase());
+                  const mems = Array.isArray(b.members) ? b.members : [];
+                  const preview = mems.slice(0, 3).map((m) => `@${m.name}`).join(' ');
+                  const dotSt =
+                    (b.activeHelpCount || 0) > 0
+                      ? 'WAITING_QUESTION'
+                      : meta.active
+                        ? 'RUNNING'
+                        : 'COMPLETED';
+                  const timeStr = formatBoardTime(b.updatedAt);
+                  return `
+                    <div class="run-row board-dir-row" role="button" tabindex="0" data-open-board="${esc(b.boardId)}">
+                      <span class="${statusDotClass(dotSt)}" aria-hidden="true"></span>
+                      <div class="run-body">
+                        <div class="run-top">
+                          <span class="run-title">#${esc(b.boardId)}${showWs ? ` <span class="board-ws-pill">${esc(wsShort)}</span>` : ''}</span>
+                          <span class="board-dir-right">${timeStr ? `<span class="run-time mono">${esc(timeStr)}</span>` : ''}<svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg></span>
+                        </div>
+                        <div class="run-meta">
+                          ${(b.activeHelpCount || 0) > 0 ? `<span class="run-badge tag-help">${b.activeHelpCount} help</span>` : ''}
+                          <span>${mems.length} member${mems.length === 1 ? '' : 's'}</span>
+                          ${preview ? `<span class="board-dir-members">${esc(preview)}${mems.length > 3 ? ` +${mems.length - 3}` : ''}</span>` : ''}
+                          <span class="mono">${b.messageCount || 0} msg${(b.messageCount || 0) === 1 ? '' : 's'}</span>
+                        </div>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('');
+              return `
+                <div class="session-group" data-session-id="${esc(sg.id)}">
+                  <button type="button" class="session-head" data-toggle-session="${esc(sg.id)}" aria-expanded="${sCollapsed ? 'false' : 'true'}">
+                    <svg class="icon chevron ${sCollapsed ? '' : 'open'}" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                    <span class="group-name">${esc(sg.name)}</span>
+                    <span class="group-count">${sg.boardCount} board${sg.boardCount === 1 ? '' : 's'} · ${sg.messageCount} msg${sg.messageCount === 1 ? '' : 's'}</span>
+                  </button>
+                  <div class="group-children${sCollapsed ? ' hidden' : ''}">${boardRows}</div>
+                </div>
+              `;
+            })
+            .join('');
+          return `
+            <div class="project-group" data-project-id="${esc(pg.id)}">
+              <button type="button" class="project-head" data-toggle-project="${esc(pg.id)}" aria-expanded="${pCollapsed ? 'false' : 'true'}">
+                <svg class="icon chevron ${pCollapsed ? '' : 'open'}" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                <span class="group-name">${esc(pg.name)}</span>
+                <span class="group-count">${pg.sessions.length} session${pg.sessions.length === 1 ? '' : 's'} · ${pg.boardCount} board${pg.boardCount === 1 ? '' : 's'} · ${pg.messageCount} msg${pg.messageCount === 1 ? '' : 's'}</span>
+              </button>
+              <div class="group-children${pCollapsed ? ' hidden' : ''}">${sessionHtml}</div>
+            </div>
+          `;
+        })
+        .join('');
+      updateBoardFollowUi();
+      return;
+    }
+
     const activeSummary =
       state.boards.find((b) => b.boardId === state.selectedBoardId) || state.boards[0];
     if (activeSummary && state.selectedBoardId !== activeSummary.boardId) {
@@ -6897,9 +7164,24 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       state.boardLastSeq = 0;
     }
 
-    const channels = activeSummary?.channels || ['main'];
-    const boardOptions = state.boards
-      .map((b) => `<option value="${esc(b.boardId)}"${b.boardId === state.selectedBoardId ? ' selected' : ''}>${esc(b.boardId)} (${b.messageCount || 0})</option>`)
+    const curMeta = activeSummary
+      ? DshBoardTreeLogic.resolveBoardMeta(activeSummary, state.runs, state.sessions, state.projects)
+      : null;
+    const siblingBoards =
+      state.scope === 'global' && curMeta
+        ? state.boards.filter((b) => {
+            const m = DshBoardTreeLogic.resolveBoardMeta(b, state.runs, state.sessions, state.projects);
+            return m.projectId === curMeta.projectId && m.convId === curMeta.convId;
+          })
+        : state.boards;
+
+    const channels = [
+      ...new Set(
+        (activeSummary?.channels || ['main']).map((ch) => DshBoardTreeLogic.normalizeBoardChannel(ch)),
+      ),
+    ];
+    const boardOptions = siblingBoards
+      .map((b) => `<option value="${esc(b.boardId)}"${b.boardId === state.selectedBoardId ? ' selected' : ''}>#${esc(b.boardId)} (${b.messageCount || 0})</option>`)
       .join('');
     const channelOptions = ['<option value="">All channels</option>']
       .concat(channels.map((ch) => `<option value="${esc(ch)}"${ch === state.boardChannel ? ' selected' : ''}>#${esc(ch)}</option>`))
@@ -6924,7 +7206,16 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const selStart = focusSearch ? document.activeElement.selectionStart : null;
     const selEnd = focusSearch ? document.activeElement.selectionEnd : null;
 
+    const detailHeadHtml =
+      state.scope === 'global' && curMeta && activeSummary
+        ? `<div class="board-detail-head">
+            <button type="button" class="ghost-btn sm board-back-btn" data-back-board-list><svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 3.5 6 8l4.5 4.5"/></svg><span>All Boards</span></button>
+            <span class="board-breadcrumb" title="${esc(`${curMeta.projectName} / ${curMeta.title} / #${activeSummary.boardId}`)}">${esc(curMeta.projectName)}<span class="board-crumb-sep">/</span>${esc(curMeta.title)}<span class="board-crumb-sep">/</span><strong>#${esc(activeSummary.boardId)}</strong></span>
+          </div>`
+        : '';
+
     toolbarEl.innerHTML = `
+      ${detailHeadHtml}
       <label class="search board-search">
         <svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></svg>
         <input id="b-search" type="search" value="${esc(state.boardSearch)}" placeholder="Search messages" aria-label="Search board messages" autocomplete="off">
@@ -6935,7 +7226,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       <span class="select">
         <select id="b-channel" aria-label="Filter channel">${channelOptions}</select>
       </span>
-      <span class="select${state.boards.length <= 1 ? ' hidden' : ''}">
+      <span class="select${siblingBoards.length <= 1 ? ' hidden' : ''}">
         <select id="b-select" aria-label="Select shared board">${boardOptions}</select>
       </span>
       <button type="button" id="b-follow" class="ghost-btn sm follow-btn${state.boardFollow ? ' active' : ''}" aria-pressed="${state.boardFollow ? 'true' : 'false'}" title="Follow new messages">Follow</button>
@@ -6944,7 +7235,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const rosterHtml = members
       .map(
         (m) => `
-          <span class="member-pill" title="${esc(m.role || m.kind)} · #${esc(m.channel || 'main')}">
+          <span class="member-pill" title="${esc(m.role || m.kind)} · #${esc(DshBoardTreeLogic.normalizeBoardChannel(m.channel))}">
             <span class="${statusDotClass(m.status === 'needs_assistance' ? 'WAITING_QUESTION' : m.status === 'active' ? 'RUNNING' : m.status)}" aria-hidden="true"></span>
             <span>@${esc(m.name)}</span>
             <span class="muted">${esc(m.kind)}</span>
@@ -7030,7 +7321,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         const expanded = state.expandedBoardSeqs.has(m.seq);
         const bodyCls = `board-msg-body${isLong && !expanded ? ' clamped' : ''}`;
         const timeStr = formatBoardTime(m.createdAt || m.timestamp);
-        const showChannel = Boolean((m.channel && m.channel !== 'main') || channels.length > 1);
+        const normCh = DshBoardTreeLogic.normalizeBoardChannel(m.channel);
+        const showChannel = Boolean(normCh !== 'main' || channels.length > 1);
         const authorRole = DshWhaleLogic.resolveBoardAuthorRole(
           m.author,
           m.authorKind,
@@ -7046,7 +7338,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
                 <span class="board-msg-who">
                   <strong class="board-author">@${esc(m.author)}</strong>
                   ${recipients.length ? `<span class="board-recipients">→ ${recipients.map((r) => `<span class="board-recipient">@${esc(r)}</span>`).join(' ')}</span>` : ''}
-                  ${showChannel ? `<span class="board-channel">#${esc(m.channel || 'main')}</span>` : ''}
+                  ${showChannel ? `<span class="board-channel">#${esc(normCh)}</span>` : ''}
                   ${isHelp ? '<span class="run-badge tag-help board-help-pill">help</span>' : ''}
                 </span>
                 <span class="board-msg-meta">#${esc(m.seq)}${timeStr ? ` · ${esc(timeStr)}` : ''}</span>
@@ -8182,7 +8474,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         shouldContinueImmediately = true;
       } else {
         const boardFlowActive =
-          state.activeTab === 'board' || (state.activeTab === 'graph' && state.graphView === 'board');
+          (state.activeTab === 'board' && Boolean(state.selectedBoardId)) ||
+          (state.activeTab === 'graph' && state.graphView === 'board');
         const qs = new URLSearchParams({
           ...(reqConv ? { conversationId: reqConv } : {}),
           ...(state.workspace ? { cwd: state.workspace } : {}),
@@ -8224,7 +8517,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
             state.boardData = null;
             state.boardEtag = '';
             state.boardLastSeq = 0;
-          } else if (!state.boards.some((b) => b.boardId === state.selectedBoardId)) {
+          } else if (state.selectedBoardId && !state.boards.some((b) => b.boardId === state.selectedBoardId)) {
+            state.selectedBoardId = state.scope === 'session' ? state.boards[0].boardId : '';
+            state.boardChannel = '';
+            state.boardEtag = '';
+            state.boardData = null;
+            state.boardLastSeq = 0;
+          } else if (!state.selectedBoardId && state.scope === 'session') {
             state.selectedBoardId = state.boards[0].boardId;
             state.boardChannel = '';
             state.boardEtag = '';
@@ -8259,12 +8558,15 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           state.lastSessionLocked = state.sessionLocked;
         }
 
+        const targetBoardId =
+          state.selectedBoardId ||
+          (state.activeTab === 'graph' && state.graphView === 'board' ? state.boards[0]?.boardId || '' : '');
         const wantBoardData =
           state.activeTab === 'board' || (state.activeTab === 'graph' && state.graphView === 'board');
-        if (wantBoardData && state.selectedBoardId) {
+        if (wantBoardData && targetBoardId) {
           const bqs = new URLSearchParams({
-            boardId: state.selectedBoardId,
-            ...(state.boardChannel ? { channel: state.boardChannel } : {}),
+            boardId: targetBoardId,
+            ...(state.selectedBoardId && state.boardChannel ? { channel: state.boardChannel } : {}),
             ...(state.boardEtag && !force ? { etag: state.boardEtag } : {}),
             ...(waitMs > 0 ? { waitMs: String(waitMs) } : {}),
           });
@@ -8532,7 +8834,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (state.graphView === view) return;
     state.graphView = view;
     renderGraphTab();
-    if (view === 'board' && state.selectedBoardId) void poll(true);
+    if (view === 'board' && state.boards.length > 0) void poll(true);
   });
 
   $('graph-panel')?.addEventListener('click', (e) => {
@@ -8586,6 +8888,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     }
     const authorNode = e.target.closest('[data-board-author]');
     if (authorNode) {
+      if (!state.selectedBoardId && state.boards.length > 0) {
+        state.selectedBoardId = state.boardData?.boardId || state.boards[0].boardId;
+      }
       state.boardAuthor = authorNode.dataset.boardAuthor || '';
       state.activeTab = 'board';
       state.tabChosen = true;
@@ -8778,6 +9083,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (e.target?.id === 'b-search') {
       state.boardSearch = e.target.value;
       renderBoardTab();
+    } else if (e.target?.id === 'b-dir-search') {
+      state.boardDirSearch = e.target.value;
+      renderBoardTab();
     }
   });
   $('board-toolbar')?.addEventListener('change', (e) => {
@@ -8803,6 +9111,18 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     }
   });
   $('board-toolbar')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-back-board-list]')) {
+      state.selectedBoardId = '';
+      state.boardChannel = '';
+      state.boardAuthor = '';
+      state.boardSearch = '';
+      state.boardEtag = '';
+      state.boardData = null;
+      state.boardLastSeq = 0;
+      state.pendingBoardJump = 0;
+      renderBoardTab();
+      return;
+    }
     const follow = e.target.closest('#b-follow');
     if (!follow) return;
     state.boardFollow = !state.boardFollow;
@@ -8810,6 +9130,43 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (state.boardFollow) scrollBoardToBottom(true);
   });
   $('board-feed')?.addEventListener('click', (e) => {
+    const projHead = e.target.closest('[data-toggle-project]');
+    if (projHead) {
+      const pid = projHead.dataset.toggleProject;
+      if (pid) {
+        if (state.collapsedProjects.has(pid)) state.collapsedProjects.delete(pid);
+        else state.collapsedProjects.add(pid);
+        renderBoardTab();
+      }
+      return;
+    }
+    const sessHead = e.target.closest('[data-toggle-session]');
+    if (sessHead) {
+      const sid = sessHead.dataset.toggleSession;
+      if (sid) {
+        if (state.collapsedSessions.has(sid)) state.collapsedSessions.delete(sid);
+        else state.collapsedSessions.add(sid);
+        renderBoardTab();
+      }
+      return;
+    }
+    const openBoard = e.target.closest('[data-open-board]');
+    if (openBoard) {
+      const bid = openBoard.dataset.openBoard;
+      if (bid) {
+        state.selectedBoardId = bid;
+        state.boardChannel = '';
+        state.boardAuthor = '';
+        state.boardSearch = '';
+        state.boardEtag = '';
+        state.boardData = null;
+        state.boardLastSeq = 0;
+        state.pendingBoardJump = 0;
+        renderBoardTab();
+        void poll(true);
+      }
+      return;
+    }
     const fileLink = e.target.closest('[data-open-file]');
     if (fileLink) {
       e.preventDefault();

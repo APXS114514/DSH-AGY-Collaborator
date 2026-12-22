@@ -6,6 +6,7 @@ import {
   advanceMemberDeliveredSeq,
   getBoardsDirSignature,
   listBoards,
+  normalizeBoardChannel,
   parseMentions,
   postBoardMessage,
   readBoardMessages,
@@ -133,5 +134,40 @@ describe('@agy-dsh-collab/shared board-store', () => {
     // Direct lock verification
     const locked = withBoardLockSync(path.join(tempRoot, 'boards', 'sprint-1'), () => 'ok');
     expect(locked).toBe('ok');
+  });
+
+  it('normalizes legacy #main channels consistently across post, read, roster, and listBoards', () => {
+    expect(normalizeBoardChannel('#main')).toBe('main');
+    expect(normalizeBoardChannel('##api')).toBe('api');
+    expect(normalizeBoardChannel('')).toBe('main');
+    expect(normalizeBoardChannel(undefined)).toBe('main');
+
+    upsertBoardMember(
+      'norm-board',
+      {
+        name: 'worker-norm',
+        kind: 'dsh',
+        channel: '#main',
+        status: 'active',
+      },
+      tempRoot,
+    );
+    const posted = postBoardMessage(
+      {
+        boardId: 'norm-board',
+        author: 'worker-norm',
+        authorKind: 'dsh',
+        channel: '#main',
+        body: 'hello normalized channel',
+      },
+      tempRoot,
+    );
+    expect(posted.channel).toBe('main');
+    expect(readBoardMessages('norm-board', { channel: '#main' }, tempRoot).map((m) => m.seq)).toEqual([1]);
+    expect(readBoardMessages('norm-board', { channel: 'main' }, tempRoot).map((m) => m.seq)).toEqual([1]);
+    expect(readBoardRoster('norm-board', tempRoot).members['worker-norm']?.channel).toBe('main');
+
+    const boards = listBoards(tempRoot);
+    expect(boards[0]?.channels).toEqual(['main']);
   });
 });

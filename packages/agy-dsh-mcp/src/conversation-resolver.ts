@@ -3,7 +3,13 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getEffectiveWorkspace, type RunIndexEntry } from '@agy-dsh-collab/shared';
+import {
+  getCollabPaths,
+  getEffectiveWorkspace,
+  loadSessionPlan,
+  type BoardSummary,
+  type RunIndexEntry,
+} from '@agy-dsh-collab/shared';
 
 export interface SubagentGroupSummary {
   conversationId: string;
@@ -996,13 +1002,23 @@ export class ConversationResolver {
       }
 
       const proj = this.resolveProjectForRun(convId, rootId, getEffectiveWorkspace(run), dbByConv, projectNameById, projectFolders);
+      const effectiveProjectId =
+        proj.projectId !== UNASSIGNED_PROJECT_ID
+          ? proj.projectId
+          : run.agyProjectId?.trim() || proj.projectId;
+      const effectiveProjectName =
+        proj.projectId !== UNASSIGNED_PROJECT_ID
+          ? proj.projectName
+          : run.agyProjectId?.trim() && run.agyProjectId.trim() !== UNASSIGNED_PROJECT_ID
+            ? run.agyProjectName?.trim() || proj.projectName
+            : proj.projectName;
 
       return {
         ...run,
         agyConversationId: convId,
         agyConversationTitle: resolvedTitle,
-        agyProjectId: proj.projectId,
-        agyProjectName: proj.projectName,
+        agyProjectId: effectiveProjectId,
+        agyProjectName: effectiveProjectName,
         ...(parentId ? { parentConversationId: parentId } : {}),
         ...(rootId && rootId !== convId ? { rootConversationId: rootId } : {}),
         ...(subagentConversationId ? { subagentConversationId } : {}),
@@ -1173,5 +1189,164 @@ export class ConversationResolver {
       lineageIds: lineageMap ? [...lineageMap.keys()] : [],
       signature,
     };
+  }
+
+  /**
+   * Enrich shared message boards with owning Antigravity project, session, and workspace metadata
+   * so global dashboards can present `Workspace/Project -> Session -> Board`.
+   */
+  resolveBoards(
+    boards: BoardSummary[],
+    resolvedRuns: RunIndexEntry[],
+    sessions: SessionGroupSummary[],
+    collabHome?: string,
+  ): BoardSummary[] {
+    if (boards.length === 0) return [];
+    const { appDataDirs, entriesByConv, parentByChild, dbByConv, projectNameById, projectFolders } =
+      this.scanAllArtifacts();
+
+    const findRootOf = (convId: string): string => {
+      let cur = convId;
+      const seen = new Set<string>([cur]);
+      while (true) {
+        const p = parentByChild.get(cur)?.parentId;
+        if (!p || seen.has(p)) break;
+        seen.add(p);
+        cur = p;
+      }
+      return cur;
+    };
+
+    const runByTaskId = new Map<string, RunIndexEntry>();
+    const runsByBoardId = new Map<string, RunIndexEntry[]>();
+    for (const run of resolvedRuns) {
+      runByTaskId.set(run.taskId, run);
+      const bid = run.boardId?.trim();
+      if (bid) {
+        const list = runsByBoardId.get(bid) ?? [];
+        list.push(run);
+        runsByBoardId.set(bid, list);
+      }
+    }
+
+    const sessionByConvId = new Map<string, SessionGroupSummary>();
+    for (const s of sessions) {
+      sessionByConvId.set(s.conversationId, s);
+    }
+
+    const boardToPlanRoot = new Map<string, { rootId: string; updatedAtMs: number }>();
+    try {
+      const paths = getCollabPaths(collabHome);
+      if (fs.existsSync(paths.sessionsDir)) {
+        for (const ent of fs.readdirSync(paths.sessionsDir, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const plan = loadSessionPlan(ent.name, collabHome);
+          const bid = plan?.boardId?.trim();
+          if (!bid) continue;
+          const rootId = plan?.rootConversationId?.trim() || ent.name;
+          const ts = Date.parse(plan?.updatedAt || '') || 0;
+          const prev = boardToPlanRoot.get(bid);
+          if (!prev || ts >= prev.updatedAtMs) {
+            boardToPlanRoot.set(bid, { rootId, updatedAtMs: ts });
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable plan directories
+    }
+
+    return boards.map((board) => {
+      const matchedMap = new Map<string, RunIndexEntry>();
+      for (const r of runsByBoardId.get(board.boardId) ?? []) {
+        matchedMap.set(r.taskId, r);
+      }
+      for (const m of board.members ?? []) {
+        const tid = m.taskId?.trim();
+        if (tid && runByTaskId.has(tid)) {
+          matchedMap.set(tid, runByTaskId.get(tid)!);
+        }
+      }
+
+      const matchedRuns = [...matchedMap.values()].sort((a, b) => {
+        const aProj = a.agyProjectId && a.agyProjectId !== UNASSIGNED_PROJECT_ID ? 1 : 0;
+        const bProj = b.agyProjectId && b.agyProjectId !== UNASSIGNED_PROJECT_ID ? 1 : 0;
+        if (bProj !== aProj) return bProj - aProj;
+        const aConv = a.rootConversationId || a.agyConversationId ? 1 : 0;
+        const bConv = b.rootConversationId || b.agyConversationId ? 1 : 0;
+        if (bConv !== aConv) return bConv - aConv;
+        const aTs = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+        const bTs = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+        return bTs - aTs;
+      });
+
+      const bestRun = matchedRuns[0];
+      const cwdRun =
+        bestRun && getEffectiveWorkspace(bestRun)
+          ? bestRun
+          : matchedRuns.find((r) => Boolean(getEffectiveWorkspace(r)));
+      const cwd = cwdRun ? getEffectiveWorkspace(cwdRun) : '';
+
+      const memberConvId = (board.members ?? []).find((m) => m.conversationId?.trim())?.conversationId?.trim() || '';
+      const runConvRaw = bestRun?.rootConversationId?.trim() || bestRun?.agyConversationId?.trim() || '';
+      const planRootId = boardToPlanRoot.get(board.boardId)?.rootId || '';
+      const convId =
+        (bestRun?.rootConversationId?.trim() || '') ||
+        (runConvRaw ? findRootOf(runConvRaw) : '') ||
+        planRootId ||
+        (memberConvId ? findRootOf(memberConvId) : '') ||
+        'unassigned';
+
+      const sess = convId !== 'unassigned' ? sessionByConvId.get(convId) : undefined;
+      const bestRunMatchesRoot =
+        bestRun && (bestRun.rootConversationId?.trim() || bestRun.agyConversationId?.trim()) === convId;
+      const convTitle =
+        convId === 'unassigned'
+          ? 'Other / Standalone Boards'
+          : sess?.title ||
+            (bestRunMatchesRoot ? bestRun?.agyConversationTitle?.trim() : '') ||
+            this.resolveCanonicalTitle(
+              convId,
+              appDataDirs,
+              entriesByConv,
+              dbByConv,
+              bestRunMatchesRoot ? bestRun?.agyConversationTitle : undefined,
+            ) ||
+            'Other / Standalone Boards';
+
+      let projectId = '';
+      let projectName = '';
+      if (bestRun?.agyProjectId && bestRun.agyProjectId !== UNASSIGNED_PROJECT_ID) {
+        projectId = bestRun.agyProjectId;
+        projectName = bestRun.agyProjectName || projectNameById.get(projectId) || `Project ${projectId.slice(0, 8)}`;
+      } else if (sess?.projectId && sess.projectId !== UNASSIGNED_PROJECT_ID) {
+        projectId = sess.projectId;
+        projectName = sess.projectName || projectNameById.get(projectId) || `Project ${projectId.slice(0, 8)}`;
+      } else {
+        const proj = this.resolveProjectForRun(
+          memberConvId || (convId === 'unassigned' ? '' : convId),
+          convId === 'unassigned' ? '' : convId,
+          cwd,
+          dbByConv,
+          projectNameById,
+          projectFolders,
+        );
+        projectId = proj.projectId;
+        projectName = proj.projectName;
+      }
+
+      if (projectId === UNASSIGNED_PROJECT_ID && cwd) {
+        projectId = `ws:${normalizeFsPath(cwd)}`;
+        projectName = path.basename(cwd) || cwd;
+      }
+
+      return {
+        ...board,
+        ...(cwd ? { cwd } : {}),
+        agyConversationId: convId,
+        agyConversationTitle: convTitle,
+        agyProjectId: projectId,
+        agyProjectName: projectName,
+      };
+    });
   }
 }

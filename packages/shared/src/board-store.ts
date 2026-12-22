@@ -16,6 +16,10 @@ const MAX_BODY_CHARS = 16_000;
 const LOCK_STALE_MS = 10_000;
 const LOCK_TIMEOUT_MS = 3_000;
 
+export function normalizeBoardChannel(raw?: string): string {
+  return String(raw ?? '').trim().replace(/^#+/, '') || 'main';
+}
+
 export function withBoardLockSync<T>(boardDir: string, fn: () => T): T {
   fs.mkdirSync(boardDir, { recursive: true });
   const lockPath = path.join(boardDir, '.lock');
@@ -116,7 +120,7 @@ export function upsertBoardMember(
     const member: BoardMember = {
       ...(prev ?? {}),
       ...memberInput,
-      channel: memberInput.channel || prev?.channel || 'main',
+      channel: normalizeBoardChannel(memberInput.channel || prev?.channel),
       deliveredSeq: memberInput.deliveredSeq ?? prev?.deliveredSeq ?? 0,
       updatedAt: nowIso,
     };
@@ -192,7 +196,7 @@ export function postBoardMessage(input: PostBoardMessageInput, homeOverride?: st
     const existing = readAllMessagesRaw(messagesPath);
     const lastSeq = existing.length > 0 ? existing[existing.length - 1]!.seq : 0;
     const seq = lastSeq + 1;
-    const channel = input.channel?.trim() || 'main';
+    const channel = normalizeBoardChannel(input.channel);
     const mentions = parseMentions(trimmedBody, input.mentions);
     const kind: BoardMessageKind = input.kind ?? (input.helpPayload ? 'help' : 'post');
     const nowIso = new Date().toISOString();
@@ -243,21 +247,25 @@ export function readBoardMessages(
   const paths = getCollabPaths(homeOverride);
   const all = readAllMessagesRaw(paths.boardMessagesPath(boardId));
   const since = typeof filter.since === 'number' && Number.isFinite(filter.since) ? filter.since : 0;
-  const channel = filter.channel?.trim();
+  const channel = filter.channel?.trim() ? normalizeBoardChannel(filter.channel) : undefined;
   const forMember = filter.forMember?.trim();
   const kindSet = filter.kinds?.length ? new Set(filter.kinds) : undefined;
   const roster = forMember ? readRosterUnlocked(paths.boardMembersPath(boardId), boardId) : undefined;
-  const memberChannel = forMember ? roster?.members[forMember]?.channel : undefined;
+  const memberChannel =
+    forMember && roster?.members[forMember]?.channel
+      ? normalizeBoardChannel(roster.members[forMember].channel)
+      : undefined;
 
   let filtered = all.filter((m) => {
     if (m.seq <= since) return false;
     if (kindSet && !kindSet.has(m.kind)) return false;
 
+    const msgChannel = normalizeBoardChannel(m.channel);
     const hitsAll = m.mentions.includes('@all');
     const hitsMember = Boolean(
       forMember && (m.author === forMember || m.mentions.includes(`@${forMember}`) || (memberChannel && m.mentions.includes(`@#${memberChannel}`))),
     );
-    const hitsChannel = Boolean(channel && (m.channel === channel || m.mentions.includes(`@#${channel}`)));
+    const hitsChannel = Boolean(channel && (msgChannel === channel || m.mentions.includes(`@#${channel}`)));
 
     if (channel && forMember) {
       return hitsChannel || hitsMember || hitsAll;
@@ -266,7 +274,7 @@ export function readBoardMessages(
       return hitsChannel || hitsAll;
     }
     if (forMember) {
-      return hitsMember || hitsAll || m.channel === memberChannel;
+      return hitsMember || hitsAll || msgChannel === memberChannel;
     }
     return true;
   });
@@ -298,12 +306,12 @@ export function listBoards(homeOverride?: string): BoardSummary[] {
     const channels = new Set<string>();
     let activeHelpCount = 0;
     for (const m of messages) {
-      if (m.channel) channels.add(m.channel);
+      if (m.channel) channels.add(normalizeBoardChannel(m.channel));
       if (m.kind === 'help') activeHelpCount += 1;
     }
     const members = Object.values(roster.members);
     for (const mem of members) {
-      if (mem.channel) channels.add(mem.channel);
+      if (mem.channel) channels.add(normalizeBoardChannel(mem.channel));
     }
     const lastMsgTs = messages.length > 0 ? messages[messages.length - 1]!.timestamp : '';
     const updatedAt =

@@ -320,6 +320,23 @@ code {
   font-size: var(--text-xs); color: var(--sw-fg-muted);
 }
 .ag-board-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 2px 0 10px; }
+.ag-board-detail-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 2px 0 8px; margin-bottom: 6px; border-bottom: 1px solid var(--sw-line);
+}
+.ag-board-back-btn { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.ag-board-breadcrumb {
+  flex: 1 1 160px; min-width: 0; font-size: var(--text-xs); color: var(--sw-fg-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ag-board-breadcrumb strong { color: var(--sw-fg); font-weight: 600; }
+.ag-board-crumb-sep { margin: 0 4px; color: var(--sw-fg-faint); }
+.ag-board-dir-right { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--sw-fg-faint); }
+.ag-board-dir-members { color: var(--sw-fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.ag-board-ws-pill {
+  font-size: 10.5px; font-weight: 500; padding: 1px 6px; border-radius: 999px;
+  background: var(--sw-fill); color: var(--sw-fg-muted); margin-left: 4px; vertical-align: middle;
+}
 .ag-board-feed { display: flex; flex-direction: column; gap: 0; }
 .ag-board-msg {
   display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 0 10px;

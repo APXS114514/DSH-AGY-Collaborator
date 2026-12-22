@@ -646,7 +646,8 @@ export function formatBoardMessageDisplay(
     }
   }
   const isLong = displayBody.split('\n').length > 5 || displayBody.length > 420;
-  const showChannel = Boolean((msg.channel && msg.channel !== 'main') || channelCount > 1);
+  const normChannel = String(msg.channel ?? '').trim().replace(/^#+/, '') || 'main';
+  const showChannel = Boolean(normChannel !== 'main' || channelCount > 1);
   return { recipients, displayBody, isLong, showChannel };
 }
 

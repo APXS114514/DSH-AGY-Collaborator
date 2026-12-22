@@ -43,9 +43,11 @@ import {
   isGlobReadEvent,
   isRedundantPermissionEvent,
   isTerminalTaskStatus,
+  normalizeBoardChannel,
   parseUnifiedDiff,
   parseStructuredEventDetail,
   renderMarkdownProse,
+  resolveBoardHierarchyMeta,
   resolveWorkspaceFilePath,
   summarizeExploreGroup,
   workspaceShortName,
@@ -132,6 +134,8 @@ const state = {
   boards: [] as BoardSummaryItem[],
   selectedBoardId: '' as string,
   boardChannel: '' as string,
+  boardSearch: '' as string,
+  boardLoading: false,
   boardMembers: [] as BoardMemberItem[],
   boardMessages: [] as BoardMessageItem[],
   expandedIds: new Set<string>(),
@@ -1356,62 +1360,173 @@ function renderBoard(): string {
   } else if (state.boardTab === 'models') {
     bodyHtml = renderModelsTab();
   } else if (state.boardTab === 'board') {
-    const cur = state.boards.find((b) => b.boardId === state.selectedBoardId) || state.boards[0];
-    const channels = cur?.channels?.length ? cur.channels : ['main'];
-    const msgCountText = state.boardMessages.length;
-    const authorLookup = new Map<string, { role?: string; kind?: string; lineageRole?: string }>();
-    const recordAuthor = (
-      rawName: string | undefined,
-      role: string | undefined,
-      kind: string | undefined,
-      lineageRole: string | undefined,
-    ) => {
-      const key = String(rawName ?? '').trim().replace(/^@+/, '').toLowerCase();
-      if (!key) return;
-      const prev = authorLookup.get(key) || {};
-      authorLookup.set(key, {
-        role: prev.role || role,
-        kind: prev.kind || kind,
-        lineageRole: prev.lineageRole || lineageRole,
+    const cur = state.selectedBoardId
+      ? state.boards.find((b) => b.boardId === state.selectedBoardId)
+      : undefined;
+    if (!cur) {
+      const q = state.boardSearch.trim().toLowerCase();
+      const filteredBoards = state.boards.filter((b) => {
+        if (!q) return true;
+        const meta = resolveBoardHierarchyMeta(b, state.runsList, state.sessions, state.projects);
+        const memberNames = (b.members ?? []).map((m) => m.name).join(' ');
+        const hay = `${b.boardId} ${meta.projectName} ${meta.title} ${meta.cwd} ${memberNames}`.toLowerCase();
+        return hay.includes(q);
       });
-    };
-    for (const bm of state.boardMembers.length ? state.boardMembers : cur?.members ?? []) {
-      recordAuthor(bm.name, bm.role, bm.kind, undefined);
-    }
-    for (const fm of members) {
-      recordAuthor(fm.name, fm.role, fm.kind, fm.lineageRole);
-    }
-    for (const r of state.runsList) {
-      recordAuthor(r.memberName, r.role, 'executor', r.lineageRole);
-    }
-    bodyHtml = `
-      <div class="ag-board-controls">
-        ${
-          state.boards.length > 1
-            ? `<span class="ag-select"><select id="ag-board-select">${state.boards.map((b) => `<option value="${esc(b.boardId)}"${b.boardId === state.selectedBoardId ? ' selected' : ''}>${esc(b.boardId)} (${b.messageCount})</option>`).join('')}</select></span>`
-            : ''
-        }
-        <span class="ag-select"><select id="ag-board-channel"><option value="">All channels</option>${channels.map((ch) => `<option value="${esc(ch)}"${ch === state.boardChannel ? ' selected' : ''}>#${esc(ch)}</option>`).join('')}</select></span>
-        <div class="ag-members-strip" style="padding:0">${(state.boardMembers.length ? state.boardMembers : cur?.members ?? [])
-          .map(
-            (m) => `<span class="ag-member-pill"><span class="${statusDotClass(m.status === 'needs_assistance' ? 'WAITING_QUESTION' : m.status === 'active' ? 'RUNNING' : m.status)}"></span>@${esc(m.name)} <span class="muted">${esc(m.kind)}</span></span>`,
-          )
-          .join('')}</div>
-      </div>
-      <div class="ag-board-feed">${
-        msgCountText === 0
-          ? `<div class="ag-notice">No messages on board yet.</div>`
-          : [...state.boardMessages]
-              .sort((a, b) => (a.seq || 0) - (b.seq || 0))
-              .map((m) => {
-                const isHelp = m.kind === 'help';
-                const parsed = formatBoardMessageDisplay(m, channels.length);
-                const expanded = state.expandedBoardSeqs.has(m.seq);
-                const timeStr = formatBoardTime(m.createdAt || m.timestamp);
-                const bodyHtml = esc(parsed.displayBody).replace(
-                  /(^|[\s,;(])(@(?:#?[A-Za-z0-9][A-Za-z0-9._-]{0,63}))/g,
-                  '$1<span class="ag-board-mention">$2</span>',
-                );
+      const boardTree = groupHierarchy(filteredBoards, (b) =>
+        resolveBoardHierarchyMeta(b, state.runsList, state.sessions, state.projects),
+      );
+      const renderBoardDirRow = (b: BoardSummaryItem) => {
+        const meta = resolveBoardHierarchyMeta(b, state.runsList, state.sessions, state.projects);
+        const wsShort = meta.cwd ? workspaceShortName(meta.cwd) : '';
+        const showWs = Boolean(wsShort && wsShort.toLowerCase() !== meta.projectName.toLowerCase());
+        const membersList = b.members ?? [];
+        const previewMembers = membersList
+          .slice(0, 3)
+          .map((m) => `@${m.name}`)
+          .join(' ');
+        const dotStatus =
+          (b.activeHelpCount || 0) > 0
+            ? 'WAITING_QUESTION'
+            : meta.active
+              ? 'RUNNING'
+              : 'COMPLETED';
+        const timeStr = formatBoardTime(b.updatedAt);
+        return `
+          <div class="ag-run-row ag-board-dir-row" data-action="open-board" data-board-id="${esc(b.boardId)}" role="button" tabindex="0">
+            <span class="${statusDotClass(dotStatus)}" aria-hidden="true"></span>
+            <div class="ag-run-body">
+              <div class="ag-run-top">
+                <span class="ag-run-title">#${esc(b.boardId)}${showWs ? ` <span class="ag-board-ws-pill">${esc(wsShort)}</span>` : ''}</span>
+                <span class="ag-board-dir-right">${timeStr ? `<span class="ag-run-time">${esc(timeStr)}</span>` : ''}${iconChevron(false, 12)}</span>
+              </div>
+              <div class="ag-run-meta">
+                ${(b.activeHelpCount || 0) > 0 ? `<span class="ag-meta-pill tag-help">${b.activeHelpCount} help</span>` : ''}
+                <span>${membersList.length} member${membersList.length === 1 ? '' : 's'}</span>
+                ${previewMembers ? `<span class="ag-board-dir-members">${esc(previewMembers)}${membersList.length > 3 ? ` +${membersList.length - 3}` : ''}</span>` : ''}
+                <span class="ag-mono ag-tabular">${b.messageCount} msg${b.messageCount === 1 ? '' : 's'}</span>
+              </div>
+            </div>
+          </div>
+        `;
+      };
+      const boardGroupsHtml =
+        filteredBoards.length === 0
+          ? `<div class="ag-notice" style="text-align:center;padding:28px 12px">${state.boards.length === 0 ? 'No shared boards yet.' : 'No matching boards.'}</div>`
+          : `<div class="ag-projects-stack">${boardTree
+              .map((p) => {
+                const pOpen = !state.collapsedProjects.has(p.projectId);
+                const pMsgs = p.items.reduce((sum, b) => sum + (b.messageCount || 0), 0);
+                const pCount = `${p.sessions.length} session${p.sessions.length === 1 ? '' : 's'} · ${p.items.length} board${p.items.length === 1 ? '' : 's'} · ${pMsgs} msg${pMsgs === 1 ? '' : 's'}`;
+                return `
+                  <section class="ag-project-group">
+                    ${renderProjectHeader(p.projectId, p.projectName, pCount, p.activeCount)}
+                    ${
+                      pOpen
+                        ? `<div class="ag-project-children">${p.sessions
+                            .map((s) => {
+                              const sOpen = !state.collapsedSessions.has(s.convId);
+                              const sMsgs = s.items.reduce((sum, b) => sum + (b.messageCount || 0), 0);
+                              const sCount = `${s.items.length} board${s.items.length === 1 ? '' : 's'} · ${sMsgs} msg${sMsgs === 1 ? '' : 's'}`;
+                              return `
+                                <section class="ag-session-group">
+                                  ${renderSessionHeader(s.convId, s.title, sCount, s.activeCount)}
+                                  ${sOpen ? `<div class="ag-session-children"><div class="ag-runs-list">${s.items.map(renderBoardDirRow).join('')}</div></div>` : ''}
+                                </section>
+                              `;
+                            })
+                            .join('')}</div>`
+                        : ''
+                    }
+                  </section>
+                `;
+              })
+              .join('')}</div>`;
+      bodyHtml = `
+        <div class="ag-toolbar">
+          <div class="ag-searchbar">
+            <label class="ag-search">
+              ${iconSearch(14)}
+              <input id="ag-board-search" type="search" placeholder="Search workspaces, sessions, or boards" value="${esc(state.boardSearch)}" autocomplete="off" />
+            </label>
+            ${
+              workspaces.length > 0
+                ? `<span class="ag-select"><select id="ag-board-cwd-filter" class="${state.cwdFilter ? 'set' : ''}"><option value="">All workspaces</option>${workspaces.map((ws) => `<option value="${esc(ws)}"${ws === state.cwdFilter ? ' selected' : ''}>${esc(workspaceShortName(ws))}</option>`).join('')}</select></span>`
+                : ''
+            }
+          </div>
+        </div>
+        ${boardGroupsHtml}
+      `;
+    } else {
+      const curMeta = resolveBoardHierarchyMeta(cur, state.runsList, state.sessions, state.projects);
+      const siblingBoards = state.boards.filter((b) => {
+        const m = resolveBoardHierarchyMeta(b, state.runsList, state.sessions, state.projects);
+        return m.projectId === curMeta.projectId && m.convId === curMeta.convId;
+      });
+      const channels = [...new Set((cur.channels?.length ? cur.channels : ['main']).map((ch) => normalizeBoardChannel(ch)))];
+      const msgCountText = state.boardMessages.length;
+      const authorLookup = new Map<string, { role?: string; kind?: string; lineageRole?: string }>();
+      const recordAuthor = (
+        rawName: string | undefined,
+        role: string | undefined,
+        kind: string | undefined,
+        lineageRole: string | undefined,
+      ) => {
+        const key = String(rawName ?? '').trim().replace(/^@+/, '').toLowerCase();
+        if (!key) return;
+        const prev = authorLookup.get(key) || {};
+        authorLookup.set(key, {
+          role: prev.role || role,
+          kind: prev.kind || kind,
+          lineageRole: prev.lineageRole || lineageRole,
+        });
+      };
+      for (const bm of state.boardMembers.length ? state.boardMembers : cur.members ?? []) {
+        recordAuthor(bm.name, bm.role, bm.kind, undefined);
+      }
+      for (const fm of members) {
+        recordAuthor(fm.name, fm.role, fm.kind, fm.lineageRole);
+      }
+      for (const r of state.runsList) {
+        recordAuthor(r.memberName, r.role, 'executor', r.lineageRole);
+      }
+      bodyHtml = `
+        <div class="ag-board-detail-head">
+          <button type="button" class="ag-ghost-btn sm ag-board-back-btn" data-action="back-board-list">${iconBack(13)}<span>All Boards</span></button>
+          <div class="ag-board-breadcrumb" title="${esc(`${curMeta.projectName} / ${curMeta.title} / #${cur.boardId}`)}">
+            <span>${esc(curMeta.projectName)}</span><span class="ag-board-crumb-sep">/</span><span>${esc(curMeta.title)}</span><span class="ag-board-crumb-sep">/</span><strong>#${esc(cur.boardId)}</strong>
+          </div>
+          ${
+            siblingBoards.length > 1
+              ? `<span class="ag-select"><select id="ag-board-select">${siblingBoards.map((b) => `<option value="${esc(b.boardId)}"${b.boardId === state.selectedBoardId ? ' selected' : ''}>#${esc(b.boardId)} (${b.messageCount})</option>`).join('')}</select></span>`
+              : ''
+          }
+        </div>
+        <div class="ag-board-controls">
+          <span class="ag-select"><select id="ag-board-channel"><option value="">All channels</option>${channels.map((ch) => `<option value="${esc(ch)}"${ch === state.boardChannel ? ' selected' : ''}>#${esc(ch)}</option>`).join('')}</select></span>
+          <div class="ag-members-strip" style="padding:0">${(state.boardMembers.length ? state.boardMembers : cur.members ?? [])
+            .map(
+              (m) => `<span class="ag-member-pill"><span class="${statusDotClass(m.status === 'needs_assistance' ? 'WAITING_QUESTION' : m.status === 'active' ? 'RUNNING' : m.status)}"></span>@${esc(m.name)} <span class="muted">${esc(m.kind)}</span></span>`,
+            )
+            .join('')}</div>
+        </div>
+        <div class="ag-board-feed">${
+          state.boardLoading && msgCountText === 0
+            ? `<div class="ag-notice">Loading messages…</div>`
+            : msgCountText === 0
+              ? `<div class="ag-notice">No messages on board yet.</div>`
+              : [...state.boardMessages]
+                  .sort((a, b) => (a.seq || 0) - (b.seq || 0))
+                  .map((m) => {
+                    const isHelp = m.kind === 'help';
+                    const normCh = normalizeBoardChannel(m.channel);
+                    const parsed = formatBoardMessageDisplay({ ...m, channel: normCh }, channels.length);
+                    const expanded = state.expandedBoardSeqs.has(m.seq);
+                    const timeStr = formatBoardTime(m.createdAt || m.timestamp);
+                    const bodyHtml = esc(parsed.displayBody).replace(
+                      /(^|[\s,;(])(@(?:#?[A-Za-z0-9][A-Za-z0-9._-]{0,63}))/g,
+                      '$1<span class="ag-board-mention">$2</span>',
+                    );
                     const authorKey = String(m.author ?? '').trim().replace(/^@+/, '').toLowerCase();
                     const authorInfo = authorLookup.get(authorKey);
                     const authorKind = whaleKindOf(
@@ -1421,29 +1536,30 @@ function renderBoard(): string {
                       authorInfo?.lineageRole,
                     );
                     return `
-                  <div class="ag-board-msg${isHelp ? ' is-help' : ''}" data-seq="${esc(m.seq)}">
-                    <div class="ag-board-avatar">${pixelWhaleTileHtml(m.author, authorKind, isHelp ? 'NEEDS_ASSISTANCE' : undefined, 32)}</div>
-                    <div class="ag-board-main">
-                      <div class="ag-board-head">
-                        <span class="ag-board-who">
-                          <strong class="ag-board-author">@${esc(m.author)}</strong>
-                          ${parsed.recipients.length ? `<span class="ag-board-recipients">→ ${parsed.recipients.map((r) => `<span class="ag-board-mention">@${esc(r)}</span>`).join(' ')}</span>` : ''}
-                          ${parsed.showChannel ? `<span class="ag-board-ch">#${esc(m.channel || 'main')}</span>` : ''}
-                          ${isHelp ? '<span class="ag-meta-pill tag-help">help</span>' : ''}
-                        </span>
-                        <span class="ag-board-meta">#${esc(m.seq)}${timeStr ? ` · ${esc(timeStr)}` : ''}</span>
+                      <div class="ag-board-msg${isHelp ? ' is-help' : ''}" data-seq="${esc(m.seq)}">
+                        <div class="ag-board-avatar">${pixelWhaleTileHtml(m.author, authorKind, isHelp ? 'NEEDS_ASSISTANCE' : undefined, 32)}</div>
+                        <div class="ag-board-main">
+                          <div class="ag-board-head">
+                            <span class="ag-board-who">
+                              <strong class="ag-board-author">@${esc(m.author)}</strong>
+                              ${parsed.recipients.length ? `<span class="ag-board-recipients">→ ${parsed.recipients.map((r) => `<span class="ag-board-mention">@${esc(r)}</span>`).join(' ')}</span>` : ''}
+                              ${parsed.showChannel ? `<span class="ag-board-ch">#${esc(normCh)}</span>` : ''}
+                              ${isHelp ? '<span class="ag-meta-pill tag-help">help</span>' : ''}
+                            </span>
+                            <span class="ag-board-meta">#${esc(m.seq)}${timeStr ? ` · ${esc(timeStr)}` : ''}</span>
+                          </div>
+                          <div class="ag-board-body${parsed.isLong && !expanded ? ' clamped' : ''}">${bodyHtml}</div>
+                          ${parsed.isLong ? `<button type="button" class="ag-board-more-btn" data-action="toggle-board-msg" data-seq="${esc(m.seq)}">${expanded ? 'Show less' : 'Show more'}</button>` : ''}
+                          ${isHelp && m.helpPayload ? `<div class="ag-notice"><strong>Blocker:</strong> ${esc(m.helpPayload.blocker)} | <strong>Tried:</strong> ${esc(m.helpPayload.tried)} | <strong>Need:</strong> ${esc(m.helpPayload.need)}</div>` : ''}
+                        </div>
                       </div>
-                      <div class="ag-board-body${parsed.isLong && !expanded ? ' clamped' : ''}">${bodyHtml}</div>
-                      ${parsed.isLong ? `<button type="button" class="ag-board-more-btn" data-action="toggle-board-msg" data-seq="${esc(m.seq)}">${expanded ? 'Show less' : 'Show more'}</button>` : ''}
-                      ${isHelp && m.helpPayload ? `<div class="ag-notice"><strong>Blocker:</strong> ${esc(m.helpPayload.blocker)} | <strong>Tried:</strong> ${esc(m.helpPayload.tried)} | <strong>Need:</strong> ${esc(m.helpPayload.need)}</div>` : ''}
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')
-      }</div>
-      ${msgCountText > 3 ? `<div class="ag-board-latest-wrap"><button type="button" class="ag-board-latest-btn" data-action="board-jump-latest">↓ Latest</button></div>` : ''}
-    `;
+                    `;
+                  })
+                  .join('')
+        }</div>
+        ${msgCountText > 3 ? `<div class="ag-board-latest-wrap"><button type="button" class="ag-board-latest-btn" data-action="board-jump-latest">↓ Latest</button></div>` : ''}
+      `;
+    }
   } else {
     const projectTree = groupHierarchy(tasks, (t) => ({
       projectId: t.agyProjectId,
@@ -1813,7 +1929,7 @@ function render(): void {
 
   root.innerHTML = state.mode === 'board' ? renderBoard() : renderTaskView();
 
-  if (focusId === 'ag-search' || focusId === 'ag-models-search') {
+  if (focusId === 'ag-search' || focusId === 'ag-models-search' || focusId === 'ag-board-search') {
     const inp = document.getElementById(focusId) as HTMLInputElement | null;
     if (inp) {
       inp.focus();
@@ -1823,24 +1939,31 @@ function render(): void {
 }
 
 async function loadSelectedBoard(): Promise<void> {
-  if (!state.selectedBoardId) {
+  const reqBoardId = state.selectedBoardId;
+  if (!reqBoardId) {
+    state.boardLoading = false;
     state.boardMembers = [];
     state.boardMessages = [];
     return;
   }
+  state.boardLoading = true;
   try {
     const res = await bridge.callTool<{
       boardId?: string;
       members?: BoardMemberItem[];
       messages?: BoardMessageItem[];
     }>('dsh_app_get_board', {
-      boardId: state.selectedBoardId,
+      boardId: reqBoardId,
       ...(state.boardChannel ? { channel: state.boardChannel } : {}),
     });
+    if (state.selectedBoardId !== reqBoardId) return;
     state.boardMembers = Array.isArray(res.members) ? res.members : [];
     state.boardMessages = Array.isArray(res.messages) ? res.messages : [];
   } catch (err) {
+    if (state.selectedBoardId !== reqBoardId) return;
     state.notice = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (state.selectedBoardId === reqBoardId) state.boardLoading = false;
   }
 }
 
@@ -1941,13 +2064,12 @@ async function loadBoard(cwd?: string, silent = false): Promise<void> {
     state.projects = Array.isArray(res.projects) ? res.projects : [];
     state.sessions = Array.isArray(res.sessions) ? res.sessions : [];
     state.boards = Array.isArray(res.boards) ? res.boards : [];
-    if (state.boards.length === 0) {
+    if (state.selectedBoardId && !state.boards.some((b) => b.boardId === state.selectedBoardId)) {
       state.selectedBoardId = '';
+      state.boardChannel = '';
       state.boardMembers = [];
       state.boardMessages = [];
-    } else if (!state.boards.some((b) => b.boardId === state.selectedBoardId)) {
-      state.selectedBoardId = state.boards[0]!.boardId;
-      state.boardChannel = '';
+      state.boardLoading = false;
     }
     if (state.boardTab === 'board' && state.selectedBoardId) {
       await loadSelectedBoard();
@@ -2371,6 +2493,29 @@ root.addEventListener('click', (e) => {
       render();
       break;
     }
+    case 'open-board': {
+      const boardId = target.dataset.boardId;
+      if (!boardId) break;
+      state.selectedBoardId = boardId;
+      state.boardChannel = '';
+      state.boardMembers = [];
+      state.boardMessages = [];
+      state.expandedBoardSeqs.clear();
+      state.boardLoading = true;
+      render();
+      void loadSelectedBoard().then(() => render());
+      break;
+    }
+    case 'back-board-list': {
+      state.selectedBoardId = '';
+      state.boardChannel = '';
+      state.boardMembers = [];
+      state.boardMessages = [];
+      state.expandedBoardSeqs.clear();
+      state.boardLoading = false;
+      render();
+      break;
+    }
     case 'toggle-board-msg': {
       const seq = Number(target.dataset.seq);
       if (!Number.isFinite(seq)) break;
@@ -2470,6 +2615,9 @@ root.addEventListener('input', (e) => {
     render();
   } else if (el?.id === 'ag-models-search' && el instanceof HTMLInputElement) {
     state.modelsSearch = el.value;
+    render();
+  } else if (el?.id === 'ag-board-search' && el instanceof HTMLInputElement) {
+    state.boardSearch = el.value;
     render();
   }
 });
@@ -2585,6 +2733,9 @@ root.addEventListener('change', (e) => {
     state.statusFilter = el.value as typeof state.statusFilter;
     render();
   } else if (el?.id === 'ag-cwd-filter' && el instanceof HTMLSelectElement) {
+    state.cwdFilter = el.value;
+    void loadBoard(state.cwdFilter || undefined);
+  } else if (el?.id === 'ag-board-cwd-filter' && el instanceof HTMLSelectElement) {
     state.cwdFilter = el.value;
     void loadBoard(state.cwdFilter || undefined);
   } else if (el?.id === 'ag-board-select' && el instanceof HTMLSelectElement) {

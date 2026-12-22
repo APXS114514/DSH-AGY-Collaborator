@@ -378,9 +378,35 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
   const changeBus = getCollabChangeBus(options.collabHome);
 
   const server = new Server(
-    { name: 'agy-dsh-collab', version: '2.9.2' },
+    { name: 'agy-dsh-collab', version: '2.9.3' },
     { capabilities: { tools: {}, resources: {} } },
   );
+
+  const normalizeCwdKey = (cwd: string): string =>
+    path.resolve(cwd).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+
+  const resolveBoardsWithOptionalCwd = (
+    cwdFilter: string | undefined,
+    filteredRuns: ReturnType<typeof conversationResolver.resolveRuns>['runs'],
+    fallbackResolved: ReturnType<typeof conversationResolver.resolveRuns>,
+  ) => {
+    const ownerResolved = cwdFilter
+      ? conversationResolver.resolveRuns(taskManager.listRuns({ limit: 200 }))
+      : fallbackResolved;
+    const enriched = conversationResolver.resolveBoards(
+      listBoards(options.collabHome),
+      ownerResolved.runs,
+      ownerResolved.sessions,
+      options.collabHome,
+    );
+    if (!cwdFilter) return enriched;
+    const targetKey = normalizeCwdKey(cwdFilter);
+    const filteredBoardIds = new Set(filteredRuns.map((r) => r.boardId).filter(Boolean));
+    return enriched.filter((b) => {
+      if (filteredBoardIds.has(b.boardId)) return true;
+      return Boolean(b.cwd && normalizeCwdKey(b.cwd) === targetKey);
+    });
+  };
 
   server.setRequestHandler(ListResourcesRequestSchema, async () => ({
     resources: [
@@ -1269,7 +1295,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
         case 'dsh_open_board': {
           const parsed = OpenBoardSchema.parse(rawArgs);
           const resolved = conversationResolver.resolveRuns(taskManager.listRuns({ cwd: parsed.cwd, limit: 100 }));
-          const boards = listBoards(options.collabHome);
+          const boards = resolveBoardsWithOptionalCwd(parsed.cwd, resolved.runs, resolved);
           const rev = changeBus.getRev();
           const conversationWidth = readAntigravityConversationWidth();
           const runs = resolved.runs;
@@ -1321,7 +1347,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
           const parsed = AppListRunsSchema.parse(rawArgs);
           const rawRuns = taskManager.listRuns(parsed);
           const resolved = conversationResolver.resolveRuns(rawRuns);
-          const boards = listBoards(options.collabHome);
+          const boards = resolveBoardsWithOptionalCwd(parsed.cwd, resolved.runs, resolved);
           const rev = changeBus.getRev();
           const conversationWidth = readAntigravityConversationWidth();
           return {
@@ -1386,7 +1412,13 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
           };
         }
         case 'dsh_app_list_boards': {
-          const boards = listBoards(options.collabHome);
+          const resolved = conversationResolver.resolveRuns(taskManager.listRuns({ limit: 200 }));
+          const boards = conversationResolver.resolveBoards(
+            listBoards(options.collabHome),
+            resolved.runs,
+            resolved.sessions,
+            options.collabHome,
+          );
           const rev = changeBus.getRev();
           return {
             content: [{ type: 'text', text: JSON.stringify({ rev, boards }) }],

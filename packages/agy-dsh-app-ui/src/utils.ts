@@ -79,6 +79,71 @@ export interface BoardSummaryItem {
   channels: string[];
   activeHelpCount: number;
   members: BoardMemberItem[];
+  updatedAt?: string;
+  cwd?: string;
+  agyConversationId?: string;
+  agyConversationTitle?: string;
+  agyProjectId?: string;
+  agyProjectName?: string;
+}
+
+export function normalizeBoardChannel(raw?: string): string {
+  return String(raw ?? '').trim().replace(/^#+/, '') || 'main';
+}
+
+export interface BoardHierarchyMeta {
+  projectId: string;
+  projectName: string;
+  convId: string;
+  title: string;
+  cwd: string;
+  active: boolean;
+}
+
+export function resolveBoardHierarchyMeta(
+  board: BoardSummaryItem,
+  runs: RunSummary[],
+  sessions: SessionGroupSummary[],
+  projects: ProjectGroupSummary[],
+): BoardHierarchyMeta {
+  const matchedRun = runs.find((r) => r.boardId === board.boardId);
+  const cwd = board.cwd?.trim() || matchedRun?.cwd?.trim() || '';
+  const convId =
+    board.agyConversationId?.trim() ||
+    matchedRun?.rootConversationId?.trim() ||
+    matchedRun?.agyConversationId?.trim() ||
+    'unassigned';
+  const sessObj = convId !== 'unassigned' ? sessions.find((s) => s.conversationId === convId) : undefined;
+  const title =
+    convId === 'unassigned'
+      ? 'Other / Standalone Boards'
+      : board.agyConversationTitle?.trim() ||
+        sessObj?.title ||
+        matchedRun?.agyConversationTitle?.trim() ||
+        `Session ${convId.slice(0, 8)}`;
+
+  let projectId =
+    board.agyProjectId?.trim() ||
+    matchedRun?.agyProjectId?.trim() ||
+    sessObj?.projectId?.trim() ||
+    'unassigned';
+  const projObj = projectId !== 'unassigned' ? projects.find((p) => p.projectId === projectId) : undefined;
+  let projectName =
+    projectId === 'unassigned'
+      ? 'Other / Unassigned'
+      : board.agyProjectName?.trim() ||
+        matchedRun?.agyProjectName?.trim() ||
+        sessObj?.projectName?.trim() ||
+        projObj?.projectName ||
+        `Project ${projectId.slice(0, 8)}`;
+  if (projectId === 'unassigned' && cwd) {
+    projectId = `ws:${cwd.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()}`;
+    projectName = workspaceShortName(cwd);
+  }
+  const active =
+    (board.activeHelpCount || 0) > 0 ||
+    (board.members ?? []).some((m) => m.status === 'active' || m.status === 'needs_assistance');
+  return { projectId, projectName, convId, title, cwd, active };
 }
 
 export interface RunMemberItem {
