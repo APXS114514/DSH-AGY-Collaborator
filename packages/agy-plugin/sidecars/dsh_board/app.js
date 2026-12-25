@@ -1231,6 +1231,904 @@ const DshSonarLogic = (() => {
     };
   }
 
+  function computeLineageSwimlaneLayout(pods, opts = {}) {
+    const VIEW_W = 680;
+    const BOSS_R = 38;
+    const BOSS_CX = 64;
+    const LANE_X = 148;
+    const LANE_W = 512;
+    const LANE_HEAD_H = 30;
+    const LANE_PAD_BOTTOM = 16;
+    const CARD_W = 192;
+    const CARD_H = 48;
+    const CARD_GAP_X = 72;
+    const CARD_GAP_Y = 14;
+    const LANE_GAP = 16;
+    const TOP_PAD = 44;
+    const BOTTOM_PAD = 18;
+
+    const inputPods = Array.isArray(pods) ? pods.filter(Boolean) : [];
+    const hasPlanThreads = Array.isArray(opts?.plan?.threads) && opts.plan.threads.length > 0;
+    const planOrderMap = new Map();
+    if (hasPlanThreads) {
+      opts.plan.threads.forEach((t, idx) => {
+        if (t?.id) planOrderMap.set(String(t.id), idx);
+      });
+    }
+
+    const runChronTs = (r) => {
+      if (!r) return 0;
+      return Date.parse(r.createdAt || r.startedAt || r.updatedAt || r.finishedAt || '') || 0;
+    };
+
+    const podSortRank = (p) => {
+      const runs = Array.isArray(p?.runs) ? p.runs : [];
+      if (runs.some((r) => WAITING_PRIORITY_STATUSES.has(statusUpper(r?.status)))) return 0;
+      if (runs.some((r) => isActiveRunStatus(r?.status))) return 1;
+      const st = String(p?.status || '').toLowerCase();
+      if (st === 'waiting') return 0;
+      if (st === 'running') return 1;
+      if (st === 'done' || (Number(p?.total) > 0 && Number(p?.done) >= Number(p?.total))) return 2;
+      if (st === 'failed' || runs.some((r) => FAILED_STATUSES.has(statusUpper(r?.status)))) return 3;
+      return 4;
+    };
+
+    const orderedPods = inputPods
+      .map((pod, idx) => ({ pod, idx }))
+      .sort((a, b) => {
+        const aIsPlan = a.pod.kind === 'plan' || planOrderMap.has(String(a.pod.id));
+        const bIsPlan = b.pod.kind === 'plan' || planOrderMap.has(String(b.pod.id));
+        if (hasPlanThreads) {
+          if (aIsPlan && bIsPlan) {
+            const oa = planOrderMap.has(String(a.pod.id)) ? planOrderMap.get(String(a.pod.id)) : 9999 + a.idx;
+            const ob = planOrderMap.has(String(b.pod.id)) ? planOrderMap.get(String(b.pod.id)) : 9999 + b.idx;
+            if (oa !== ob) return oa - ob;
+          } else if (aIsPlan !== bIsPlan) {
+            return aIsPlan ? -1 : 1;
+          }
+        }
+        const ra = podSortRank(a.pod);
+        const rb = podSortRank(b.pod);
+        if (ra !== rb) return ra - rb;
+        const ta = Number(a.pod.latestTs) || 0;
+        const tb = Number(b.pod.latestTs) || 0;
+        if (tb !== ta) return tb - ta;
+        return a.idx - b.idx;
+      })
+      .map((x) => x.pod);
+
+    const cardStatusDisplay = (status) => {
+      const s = statusUpper(status);
+      if (s === 'RUNNING' || s === 'IN_PROGRESS') return { text: '• Running', tone: 'running' };
+      if (s === 'NEEDS_ASSISTANCE') return { text: '• Needs help', tone: 'help' };
+      if (WAITING_PRIORITY_STATUSES.has(s) || s === 'INTERRUPTED') {
+        return { text: '• Waiting', tone: 'waiting' };
+      }
+      if (s === 'COMPLETED') return { text: '✓ Done', tone: 'done' };
+      if (s === 'FAILED' || s === 'CANCELLED') return { text: '✕ Failed', tone: 'failed' };
+      return { text: '• Pending', tone: 'pending' };
+    };
+
+    const planTasksMap =
+      opts?.plan?.tasks && typeof opts.plan.tasks === 'object' && !Array.isArray(opts.plan.tasks)
+        ? opts.plan.tasks
+        : {};
+
+    const lanes = [];
+    let cursorY = TOP_PAD;
+    let totalDone = 0;
+    let totalCount = 0;
+
+    orderedPods.forEach((pod, pIdx) => {
+      const podRuns = Array.isArray(pod.runs) ? pod.runs.filter(Boolean) : [];
+      const threadDef =
+        hasPlanThreads && pod.id
+          ? opts.plan.threads.find((t) => String(t?.id) === String(pod.id)) || null
+          : null;
+      const taskTokens = Array.isArray(threadDef?.tasks) ? threadDef.tasks : [];
+
+      const orderedRuns = podRuns
+        .map((r, rIdx) => {
+          let planPos = 9999;
+          if (taskTokens.length > 0) {
+            const matchedIdx = taskTokens.findIndex((tok) => {
+              const desc = typeof planTasksMap[tok] === 'string' ? planTasksMap[tok] : '';
+              return findRunsForThreadToken(tok, desc, [r]).length > 0;
+            });
+            if (matchedIdx >= 0) planPos = matchedIdx;
+          }
+          return { r, planPos, ts: runChronTs(r), rIdx };
+        })
+        .sort((a, b) => {
+          if (a.planPos !== b.planPos) return a.planPos - b.planPos;
+          if (a.ts !== b.ts) return a.ts - b.ts;
+          return a.rIdx - b.rIdx;
+        })
+        .map((x) => x.r);
+
+      const entries = [];
+      for (const r of orderedRuns) {
+        const cleanName = String(r.memberName || '').trim().replace(/^@+/, '') || 'worker';
+        const disp = cardStatusDisplay(r.status);
+        entries.push({
+          id: `run:${r.taskId || cleanName}:${entries.length}`,
+          taskId: r.taskId || '',
+          name: cleanName,
+          label: `@${cleanName}`,
+          role: String(r.role || '').trim(),
+          kind: 'executor',
+          lineageRole: String(r.lineageRole || '').trim(),
+          status: r.status || '',
+          statusText: disp.text,
+          statusTone: disp.tone,
+          provider: String(r.provider || '').trim(),
+          model: String(r.model || '').trim(),
+          reasoningEffort: String(r.reasoningEffort || '').trim(),
+          durationMs: r.durationMs,
+          isSubagent: false,
+          isPlaceholder: false,
+          parentTaskId: '',
+        });
+        const subs = (Array.isArray(r.members) ? r.members : []).filter(
+          (m) => m && String(m.kind || '').toLowerCase() === 'subagent',
+        );
+        for (const sm of subs) {
+          const sName = String(sm.name || '').trim().replace(/^@+/, '') || 'subagent';
+          const sDisp = cardStatusDisplay(sm.status);
+          entries.push({
+            id: `sub:${r.taskId || cleanName}:${sm.id || sm.sessionId || sName}:${entries.length}`,
+            taskId: r.taskId || '',
+            name: sName,
+            label: `@${sName}`,
+            role: 'DSH Subagent',
+            kind: 'subagent',
+            lineageRole: 'subagent',
+            status: sm.status || '',
+            statusText: sDisp.text,
+            statusTone: sDisp.tone,
+            provider: '',
+            model: String(sm.model || '').trim(),
+            reasoningEffort: '',
+            durationMs: undefined,
+            isSubagent: true,
+            isPlaceholder: false,
+            parentTaskId: r.taskId || '',
+          });
+        }
+      }
+
+      const computedDone = podRuns.filter((r) => statusUpper(r?.status) === 'COMPLETED').length;
+      const done = Number.isFinite(Number(pod.done)) ? Math.max(0, Number(pod.done)) : computedDone;
+      const total = Math.max(
+        Number.isFinite(Number(pod.total)) ? Math.max(0, Number(pod.total)) : podRuns.length,
+        podRuns.length,
+        done,
+      );
+      totalDone += Math.min(done, total);
+      totalCount += total;
+
+      if (entries.length === 0) {
+        const plannedCount = total || 1;
+        entries.push({
+          id: `placeholder:${pod.id || pIdx}`,
+          taskId: '',
+          name: 'pending',
+          label: 'Pending',
+          role: '',
+          kind: 'executor',
+          lineageRole: '',
+          status: 'PENDING',
+          statusText: `${plannedCount} planned`,
+          statusTone: 'pending',
+          provider: '',
+          model: '',
+          reasoningEffort: '',
+          durationMs: undefined,
+          isSubagent: false,
+          isPlaceholder: true,
+          parentTaskId: '',
+        });
+      }
+
+      const rowsCount = Math.ceil(entries.length / 2);
+      const laneY = cursorY;
+      const laneH = LANE_HEAD_H + rowsCount * CARD_H + (rowsCount - 1) * CARD_GAP_Y + LANE_PAD_BOTTOM;
+      const cards = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const row = Math.floor(i / 2);
+        const col = i % 2;
+        const rowLen = Math.min(2, entries.length - row * 2);
+        const x =
+          rowLen === 1
+            ? LANE_X + 112
+            : LANE_X + 28 + col * (CARD_W + CARD_GAP_X);
+        const y = laneY + LANE_HEAD_H + row * (CARD_H + CARD_GAP_Y);
+        cards.push({ ...entries[i], x, y, w: CARD_W, h: CARD_H, row, col });
+      }
+
+      const innerLinks = [];
+      for (let r = 0; r < rowsCount; r += 1) {
+        const rowCards = cards.filter((c) => c.row === r);
+        if (rowCards.length === 2) {
+          const [c0, c1] = rowCards;
+          innerLinks.push({
+            type: 'row',
+            x1: c0.x + CARD_W,
+            y1: c0.y + CARD_H / 2,
+            x2: c1.x,
+            y2: c1.y + CARD_H / 2,
+          });
+        }
+        if (r < rowsCount - 1) {
+          const prev = rowCards[rowCards.length - 1];
+          const next = cards.find((c) => c.row === r + 1);
+          if (prev && next) {
+            const px = prev.x + CARD_W / 2;
+            const nx = next.x + CARD_W / 2;
+            const midY = prev.y + CARD_H + CARD_GAP_Y / 2;
+            innerLinks.push({
+              type: 'wrap',
+              d: `M${Math.round(px)} ${prev.y + CARD_H} L${Math.round(px)} ${Math.round(midY)} L${Math.round(nx)} ${Math.round(midY)} L${Math.round(nx)} ${next.y}`,
+            });
+          }
+        }
+      }
+
+      const wtBranch = podRuns
+        .map((r) => String(r?.worktree?.branch || '').trim())
+        .find(Boolean);
+      const hasWaiting = podRuns.some((r) =>
+        WAITING_PRIORITY_STATUSES.has(statusUpper(r?.status)) || statusUpper(r?.status) === 'INTERRUPTED',
+      );
+      const hasRunning = podRuns.some((r) =>
+        ['RUNNING', 'IN_PROGRESS'].includes(statusUpper(r?.status)),
+      );
+      const hasFailed = podRuns.some((r) => FAILED_STATUSES.has(statusUpper(r?.status)));
+      const matchesVerify = /qa|verif|audit|sec|test/i.test(
+        [pod.title, ...podRuns.map((r) => `${r.memberName || ''} ${r.role || ''}`)].join(' '),
+      );
+
+      let rightBadgeText;
+      let rightBadgeTone;
+      if (wtBranch) {
+        const shortBranch = wtBranch.replace(/^refs\/heads\//, '').replace(/^agy-dsh\//, '');
+        rightBadgeText = truncateMonoByWidth(`wt:${shortBranch}`, 22);
+        rightBadgeTone = 'worktree';
+      } else if (hasWaiting) {
+        rightBadgeText = 'needs attention';
+        rightBadgeTone = 'waiting';
+      } else if (hasRunning) {
+        rightBadgeText = 'active thread';
+        rightBadgeTone = 'active';
+      } else if (total > 0 && done >= total) {
+        rightBadgeText = `${done}/${total} ${matchesVerify ? 'verified' : 'done'}`;
+        rightBadgeTone = 'done';
+      } else if (hasFailed) {
+        rightBadgeText = 'failed';
+        rightBadgeTone = 'failed';
+      } else {
+        rightBadgeText = `${done}/${total} pending`;
+        rightBadgeTone = 'muted';
+      }
+
+      const laneStatus = hasWaiting
+        ? 'waiting'
+        : hasRunning
+          ? 'active'
+          : total > 0 && done >= total
+            ? 'done'
+            : hasFailed
+              ? 'failed'
+              : 'pending';
+
+      lanes.push({
+        id: String(pod.id || `lane-${pIdx}`),
+        title: String(pod.title || 'Thread'),
+        status: laneStatus,
+        done: Math.min(done, total),
+        total,
+        x: LANE_X,
+        y: laneY,
+        w: LANE_W,
+        h: laneH,
+        rightBadgeText,
+        rightBadgeTone,
+        cards,
+        innerLinks,
+        bossCurve: null,
+      });
+
+      cursorY += laneH + LANE_GAP;
+    });
+
+    const stackTop = lanes.length > 0 ? lanes[0].y : TOP_PAD;
+    const stackBottom = lanes.length > 0 ? lanes[lanes.length - 1].y + lanes[lanes.length - 1].h : TOP_PAD + 120;
+    const bossCy = Math.max(TOP_PAD + BOSS_R + 12, Math.round((stackTop + stackBottom) / 2));
+    const pillLabel = `Boss · ${totalDone}/${totalCount}`;
+    const pillW = Math.max(66, Math.ceil(svgTextWidth(pillLabel) * 6.2) + 18);
+
+    const sx = BOSS_CX + BOSS_R;
+    const sy = bossCy;
+    for (const lane of lanes) {
+      const firstCard = lane.cards[0];
+      const tx = firstCard ? firstCard.x : lane.x;
+      const ty = firstCard ? firstCard.y + CARD_H / 2 : lane.y + lane.h / 2;
+      const dx = tx - sx;
+      const c1x = sx + Math.max(36, dx * 0.42);
+      const c1y = sy;
+      const c2x = tx - Math.max(44, dx * 0.44);
+      const c2y = ty;
+      const t = 0.56;
+      const mt = 1 - t;
+      const dotX = mt * mt * mt * sx + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * tx;
+      const dotY = mt * mt * mt * sy + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * ty;
+      const tone =
+        lane.status === 'active'
+          ? 'active'
+          : lane.status === 'waiting'
+            ? 'waiting'
+            : lane.status === 'failed'
+              ? 'failed'
+              : 'done';
+      lane.bossCurve = {
+        sx,
+        sy,
+        c1x,
+        c1y,
+        c2x,
+        c2y,
+        tx,
+        ty,
+        d: `M${sx.toFixed(1)} ${sy.toFixed(1)} C${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+        dotX: Number(dotX.toFixed(1)),
+        dotY: Number(dotY.toFixed(1)),
+        tone,
+      };
+    }
+
+    const totalHeight = Math.max(240, Math.ceil(cursorY - LANE_GAP + BOTTOM_PAD));
+    return {
+      width: VIEW_W,
+      height: totalHeight,
+      boss: {
+        x: BOSS_CX,
+        y: bossCy,
+        r: BOSS_R,
+        done: totalDone,
+        total: totalCount,
+        pillLabel,
+        pillW,
+      },
+      lanes,
+    };
+  }
+
+  function classifyBoardMessageTone(msg) {
+    if (String(msg?.kind || '').toLowerCase() === 'help') return 'help';
+    const body = String(msg?.body || '');
+    if (/\[need-help\]/i.test(body)) return 'help';
+    if (
+      /\b(completed|done|verified|green|passed|all tests pass|\d+\/\d+\s*(?:green|pass|done))\b|已完成|通过|绿灯/i.test(
+        body,
+      )
+    ) {
+      return 'done';
+    }
+    return 'info';
+  }
+
+  function extractBoardMessageTag(msg, maxUnits = 16) {
+    const seqLabel = `#${msg?.seq ?? '?'}`;
+    if (classifyBoardMessageTone(msg) === 'help') return `${seqLabel} [need-help]`;
+    let body = String(msg?.body || '');
+    body = body.replace(/```[\s\S]*?```/g, ' ');
+    const lines = body
+      .split(/\r?\n/)
+      .map((line) => {
+        let s = line.trim();
+        if (!s) return '';
+        s = s.replace(/^(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63}[\s,;:—–-]*)+/, '');
+        s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+        s = s.replace(/^#+\s*/, '');
+        s = s.replace(/(\*\*|__|`|\*|~~)/g, '');
+        s = s.replace(/^(?:COMPLETED|DONE|STATUS|UPDATE|REPORT)\s*[:—–-]\s*/i, '');
+        s = s.replace(/\s+/g, ' ').trim();
+        s = s.replace(/[,.;:!?—–-]+$/, '').trim();
+        return s;
+      })
+      .filter(Boolean);
+    const first = lines[0] || '';
+    if (!first) return seqLabel;
+    const snippet = truncateSvgByWidth(first, maxUnits);
+    return snippet ? `${seqLabel} ${snippet}` : seqLabel;
+  }
+
+  function computeBoardOrbitLayout(input = {}) {
+    const VIEW_W = 640;
+    const VIEW_H = 580;
+    const CX = 320;
+    const CY = 285;
+    const HUB_R = 44;
+    const PILL_H = 22;
+
+    const boardId = String(input?.boardId || '').trim() || 'board';
+    const rawMembers = Array.isArray(input?.members) ? input.members : [];
+    const rawMessages = Array.isArray(input?.messages) ? input.messages : [];
+
+    const memberMap = new Map();
+    const ensureMember = (rawName, meta = {}) => {
+      const clean = String(rawName || '').trim().replace(/^@+/, '');
+      if (!clean || clean.toLowerCase() === 'all' || clean.startsWith('#')) return null;
+      const key = clean.toLowerCase();
+      let entry = memberMap.get(key);
+      if (!entry) {
+        entry = {
+          name: clean,
+          status: '',
+          role: '',
+          kind: '',
+          whaleKind: '',
+          lineageRole: '',
+          activity: 0,
+        };
+        memberMap.set(key, entry);
+      }
+      if (!entry.status && meta.status) entry.status = String(meta.status);
+      if (!entry.role && meta.role) entry.role = String(meta.role);
+      if (!entry.kind && meta.kind) entry.kind = String(meta.kind);
+      if (!entry.whaleKind && meta.whaleKind) entry.whaleKind = String(meta.whaleKind);
+      if (!entry.lineageRole && meta.lineageRole) entry.lineageRole = String(meta.lineageRole);
+      return entry;
+    };
+
+    for (const m of rawMembers) {
+      if (!m) continue;
+      ensureMember(m.name, {
+        status: m.status,
+        role: m.role,
+        kind: m.kind,
+        whaleKind: m.whaleKind,
+        lineageRole: m.lineageRole,
+      });
+    }
+
+    const extractMentions = (msg) => {
+      const list =
+        Array.isArray(msg?.mentions) && msg.mentions.length > 0
+          ? msg.mentions
+          : (String(msg?.body || '').match(/(^|[\s,;(])@[A-Za-z0-9][A-Za-z0-9._-]{0,63}/g) || []).map((s) =>
+              s.replace(/^[\s,;(]+/, ''),
+            );
+      const out = [];
+      const seen = new Set();
+      for (const raw of list) {
+        const clean = String(raw || '').trim().replace(/^@+/, '');
+        if (!clean || clean.toLowerCase() === 'all' || clean.startsWith('#')) continue;
+        const low = clean.toLowerCase();
+        if (!seen.has(low)) {
+          seen.add(low);
+          out.push(clean);
+        }
+      }
+      return out;
+    };
+
+    for (const msg of rawMessages) {
+      if (!msg) continue;
+      const author = ensureMember(msg.author, {
+        kind: msg.authorKind,
+        whaleKind: msg.authorWhaleKind,
+      });
+      if (author) author.activity += 1;
+      for (const target of extractMentions(msg)) {
+        const t = ensureMember(target, {});
+        if (t) t.activity += 1;
+      }
+    }
+
+    const allEntries = [...memberMap.values()];
+    let hubMember = null;
+    if (input?.hubName) {
+      const explicitKey = String(input.hubName).trim().replace(/^@+/, '').toLowerCase();
+      hubMember = memberMap.get(explicitKey) || {
+        name: String(input.hubName).trim().replace(/^@+/, ''),
+        status: 'active',
+        role: '',
+        kind: 'supervisor',
+        whaleKind: 'supervisor-dispatch',
+      };
+    } else {
+      const isSup = (e) =>
+        /supervisor/i.test(e.name) ||
+        /supervisor/i.test(e.role) ||
+        /^supervisor/i.test(e.kind) ||
+        /^supervisor/i.test(e.whaleKind);
+      const isCoord = (e) =>
+        /^(coordinator|boss|lead|dsh-lead)$/i.test(e.name) ||
+        /^(coordinator|boss|lead)$/i.test(e.kind) ||
+        /^boss$/i.test(e.whaleKind);
+      hubMember = allEntries.find(isSup) || allEntries.find(isCoord) || null;
+    }
+
+    const hubKey = hubMember ? hubMember.name.toLowerCase() : '';
+    let outerList = allEntries.filter((e) => !hubKey || e.name.toLowerCase() !== hubKey);
+
+    const foldedToOverflow = new Map();
+    if (outerList.length > 12) {
+      const ranked = outerList
+        .map((e, idx) => ({ e, idx }))
+        .sort((a, b) => b.e.activity - a.e.activity || a.idx - b.idx);
+      const kept = ranked.slice(0, 11).sort((a, b) => a.idx - b.idx).map((x) => x.e);
+      const folded = ranked.slice(11).map((x) => x.e);
+      for (const fe of folded) foldedToOverflow.set(fe.name.toLowerCase(), '__overflow__');
+      outerList = [
+        ...kept,
+        {
+          name: `+${folded.length} more`,
+          status: '',
+          role: '',
+          kind: 'overflow',
+          whaleKind: '',
+          lineageRole: '',
+          activity: folded.reduce((s, x) => s + x.activity, 0),
+          isOverflow: true,
+          overflowCount: folded.length,
+          overflowNames: folded.map((x) => x.name),
+        },
+      ];
+    }
+
+    const n = outerList.length;
+    const orbitR = n <= 6 ? 192 : n <= 10 ? 208 : 222;
+    const nodeR = n <= 6 ? 32 : n <= 10 ? 26 : 22;
+    let anglesDeg;
+    if (n === 1) anglesDeg = [-90];
+    else if (n === 2) anglesDeg = [-160, -20];
+    else {
+      const startDeg = -90 - 180 / n;
+      anglesDeg = Array.from({ length: n }, (_, i) => startDeg + (i * 360) / n);
+    }
+
+    const outerIdxByKey = new Map();
+    const outerMembers = outerList.map((e, i) => {
+      const angleDeg = anglesDeg[i] ?? -90;
+      const angleRad = (angleDeg * Math.PI) / 180;
+      const cx = CX + orbitR * Math.cos(angleRad);
+      const cy = CY + orbitR * Math.sin(angleRad);
+      const rawPill = e.isOverflow ? e.name : `@${e.name}`;
+      const pillLabel = truncateSvgByWidth(rawPill, 16);
+      const pillW = Math.max(54, Math.min(144, Math.ceil(svgTextWidth(pillLabel) * 6.4) + 16));
+      const key = e.isOverflow ? '__overflow__' : e.name.toLowerCase();
+      outerIdxByKey.set(key, i);
+      const stLow = String(e.status || '').toLowerCase();
+      const mappedStatus =
+        stLow === 'needs_assistance'
+          ? 'WAITING_QUESTION'
+          : stLow === 'active'
+            ? 'RUNNING'
+            : e.status || '';
+      return {
+        ...e,
+        key,
+        index: i,
+        angleDeg,
+        angleRad,
+        cx: Number(cx.toFixed(1)),
+        cy: Number(cy.toFixed(1)),
+        r: nodeR,
+        pillLabel,
+        pillW,
+        pillY: Number((cy + nodeR + 3).toFixed(1)),
+        mappedStatus,
+      };
+    });
+
+    const resolveEndpoint = (rawName) => {
+      const clean = String(rawName || '').trim().replace(/^@+/, '').toLowerCase();
+      if (!clean) return null;
+      if (hubKey && clean === hubKey) return '__hub__';
+      if (outerIdxByKey.has(clean)) return clean;
+      if (foldedToOverflow.has(clean)) return '__overflow__';
+      return null;
+    };
+
+    const edgeMap = new Map();
+    const recordEdge = (fromKey, toKey, msg) => {
+      if (!fromKey || !toKey || fromKey === toKey) return;
+      const key = `${fromKey}->${toKey}`;
+      const tone = classifyBoardMessageTone(msg);
+      const seq = Number(msg?.seq) || 0;
+      let cur = edgeMap.get(key);
+      if (!cur) {
+        cur = {
+          key,
+          from: fromKey,
+          to: toKey,
+          count: 0,
+          latestMsg: msg,
+          featuredMsg: msg,
+          featuredTone: tone,
+          seq,
+        };
+        edgeMap.set(key, cur);
+      }
+      cur.count += 1;
+      if ((Number(msg?.seq) || 0) >= (Number(cur.latestMsg?.seq) || 0)) cur.latestMsg = msg;
+      const curIsHelp = cur.featuredTone === 'help';
+      if (tone === 'help' && (!curIsHelp || seq >= (Number(cur.featuredMsg?.seq) || 0))) {
+        cur.featuredMsg = msg;
+        cur.featuredTone = tone;
+        cur.seq = seq;
+      } else if (!curIsHelp && seq >= (Number(cur.featuredMsg?.seq) || 0)) {
+        cur.featuredMsg = msg;
+        cur.featuredTone = tone;
+        cur.seq = seq;
+      }
+    };
+
+    for (const msg of rawMessages) {
+      if (!msg) continue;
+      const fromKey = resolveEndpoint(msg.author);
+      if (!fromKey) continue;
+      const mentions = extractMentions(msg);
+      const resolvedTargets = [];
+      for (const m of mentions) {
+        const tk = resolveEndpoint(m);
+        if (tk && tk !== fromKey && !resolvedTargets.includes(tk)) resolvedTargets.push(tk);
+      }
+      if (resolvedTargets.length === 0) {
+        if (fromKey !== '__hub__') recordEdge(fromKey, '__hub__', msg);
+      } else {
+        for (const tk of resolvedTargets) recordEdge(fromKey, tk, msg);
+      }
+    }
+
+    const quadAt = (sx, sy, qx, qy, ex, ey, t) => {
+      const mt = 1 - t;
+      return {
+        x: mt * mt * sx + 2 * mt * t * qx + t * t * ex,
+        y: mt * mt * sy + 2 * mt * t * qy + t * t * ey,
+      };
+    };
+
+    const edges = [];
+    for (const e of edgeMap.values()) {
+      const hasReverse = edgeMap.has(`${e.to}->${e.from}`);
+      const isHubEdge = e.from === '__hub__' || e.to === '__hub__';
+      const fi = outerIdxByKey.get(e.from);
+      const ti = outerIdxByKey.get(e.to);
+      const isAdjacent =
+        !isHubEdge &&
+        n >= 3 &&
+        fi !== undefined &&
+        ti !== undefined &&
+        ((fi + 1) % n === ti || (ti + 1) % n === fi);
+
+      let pathD = '';
+      let pillX = CX;
+      let pillY = CY;
+      let dotX = CX;
+      let dotY = CY;
+      let kind = 'chord';
+
+      if (isAdjacent) {
+        kind = 'arc';
+        const dir = (fi + 1) % n === ti ? 1 : -1;
+        const arcR = hasReverse ? orbitR + (dir === 1 ? 14 : -14) : orbitR;
+        const a1 = outerMembers[fi].angleRad;
+        const a2 = outerMembers[ti].angleRad;
+        let delta = a2 - a1;
+        if (dir === 1 && delta <= 0) delta += Math.PI * 2;
+        if (dir === -1 && delta >= 0) delta -= Math.PI * 2;
+        const trimAngle =
+          arcR === orbitR
+            ? 2 * Math.asin(Math.min(0.9, (nodeR + 3) / Math.max(2 * arcR, 1)))
+            : Math.asin(Math.min(0.9, (nodeR + 3) / Math.max(arcR, 1)));
+        const sa = a1 + dir * trimAngle;
+        const ea = a2 - dir * trimAngle;
+        const span = delta - dir * 2 * trimAngle;
+        const sx = CX + arcR * Math.cos(sa);
+        const sy = CY + arcR * Math.sin(sa);
+        const ex = CX + arcR * Math.cos(ea);
+        const ey = CY + arcR * Math.sin(ea);
+        const sweep = dir === 1 ? 1 : 0;
+        pathD = `M${sx.toFixed(1)} ${sy.toFixed(1)} A${arcR.toFixed(1)} ${arcR.toFixed(1)} 0 0 ${sweep} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+        const midA = sa + span * 0.5;
+        const dotA = sa + span * 0.78;
+        pillX = CX + arcR * Math.cos(midA);
+        pillY = CY + arcR * Math.sin(midA);
+        dotX = CX + arcR * Math.cos(dotA);
+        dotY = CY + arcR * Math.sin(dotA);
+      } else {
+        const aPos = e.from === '__hub__' ? { cx: CX, cy: CY, r: HUB_R + 4 } : outerMembers[fi];
+        const bPos = e.to === '__hub__' ? { cx: CX, cy: CY, r: HUB_R + 4 } : outerMembers[ti];
+        if (!aPos || !bPos) continue;
+        const dx = bPos.cx - aPos.cx;
+        const dy = bPos.cy - aPos.cy;
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len;
+        const uy = dy / len;
+        const trimA = e.from === '__hub__' ? HUB_R + 4 : nodeR + 3;
+        const trimB = e.to === '__hub__' ? HUB_R + 4 : nodeR + 3;
+        const sx = aPos.cx + ux * trimA;
+        const sy = aPos.cy + uy * trimA;
+        const ex = bPos.cx - ux * trimB;
+        const ey = bPos.cy - uy * trimB;
+        const mx = (sx + ex) / 2;
+        const my = (sy + ey) / 2;
+        let qx;
+        let qy;
+        if (isHubEdge) {
+          kind = 'hub';
+          const curve = hasReverse ? 18 : 10;
+          qx = mx - uy * curve;
+          qy = my + ux * curve;
+        } else {
+          kind = 'chord';
+          let vx = mx - CX;
+          let vy = my - CY;
+          const vlen = Math.hypot(vx, vy);
+          if (vlen < 1e-3) {
+            vx = -uy;
+            vy = ux;
+          } else {
+            vx /= vlen;
+            vy /= vlen;
+          }
+          const minClear = HUB_R + 28;
+          const push = vlen < minClear ? Math.max(48, (minClear - vlen) * 1.9 + 34) : 28;
+          const sign = hasReverse ? (e.from < e.to ? 1 : -1) : 1;
+          qx = mx + vx * push * sign;
+          qy = my + vy * push * sign;
+        }
+        pathD = `M${sx.toFixed(1)} ${sy.toFixed(1)} Q${qx.toFixed(1)} ${qy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+        const pPt = quadAt(sx, sy, qx, qy, ex, ey, isHubEdge ? 0.52 : 0.5);
+        const dPt = quadAt(sx, sy, qx, qy, ex, ey, 0.78);
+        pillX = pPt.x;
+        pillY = pPt.y;
+        dotX = dPt.x;
+        dotY = dPt.y;
+      }
+
+      const tag = extractBoardMessageTag(e.featuredMsg, 16);
+      const pillW = Math.max(66, Math.min(132, Math.ceil(svgTextWidth(tag) * 6.0) + 18));
+      edges.push({
+        key: e.key,
+        from: e.from,
+        to: e.to,
+        kind,
+        tone: e.featuredTone,
+        count: e.count,
+        seq: Number(e.featuredMsg?.seq) || 0,
+        bodyPreview: String(e.featuredMsg?.body || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+        author: String(e.featuredMsg?.author || ''),
+        tag,
+        pillW,
+        pillH: PILL_H,
+        pillX,
+        pillY,
+        dotX: Number(dotX.toFixed(1)),
+        dotY: Number(dotY.toFixed(1)),
+        pathD,
+        showPill: false,
+      });
+    }
+
+    const hubPillLabel = truncateSvgByWidth(boardId, 18);
+    const hubPillW = Math.max(72, Math.min(168, Math.ceil(svgTextWidth(hubPillLabel) * 6.4) + 20));
+
+    // Deduplicate visible pills by unique seq > 0 (prefer arc > hub > chord)
+    const kindRank = (k) => (k === 'arc' ? 0 : k === 'hub' ? 1 : 2);
+    const bestEdgeBySeq = new Map();
+    const unkeyedEdges = [];
+    for (const e of edges) {
+      if (e.seq > 0) {
+        const prev = bestEdgeBySeq.get(e.seq);
+        if (!prev) {
+          bestEdgeBySeq.set(e.seq, e);
+        } else {
+          const rCur = kindRank(e.kind);
+          const rPrev = kindRank(prev.kind);
+          if (rCur < rPrev || (rCur === rPrev && String(e.key).localeCompare(String(prev.key)) < 0)) {
+            bestEdgeBySeq.set(e.seq, e);
+          }
+        }
+      } else {
+        unkeyedEdges.push(e);
+      }
+    }
+    const prioritized = [...bestEdgeBySeq.values(), ...unkeyedEdges].sort((a, b) => {
+      const ah = a.tone === 'help' ? 0 : 1;
+      const bh = b.tone === 'help' ? 0 : 1;
+      if (ah !== bh) return ah - bh;
+      return b.seq - a.seq;
+    });
+    prioritized.slice(0, 8).forEach((e) => {
+      e.showPill = true;
+    });
+
+    const visiblePills = edges.filter((e) => e.showPill);
+    const obstacles = [
+      { x: CX, y: CY, hw: HUB_R + 14, hh: HUB_R + 14 },
+      { x: CX, y: CY + HUB_R + 15, hw: hubPillW / 2 + 8, hh: 16 },
+      ...outerMembers.flatMap((m) => [
+        { x: m.cx, y: m.cy, hw: m.r + 8, hh: m.r + 8 },
+        { x: m.cx, y: m.pillY + 9, hw: m.pillW / 2 + 4, hh: 13 },
+      ]),
+    ];
+
+    const clampPill = (p) => {
+      const halfW = p.pillW / 2;
+      const halfH = p.pillH / 2;
+      p.pillX = Math.max(12 + halfW, Math.min(VIEW_W - 12 - halfW, p.pillX));
+      p.pillY = Math.max(12 + halfH, Math.min(VIEW_H - 12 - halfH, p.pillY));
+    };
+    for (const p of visiblePills) clampPill(p);
+
+    for (let iter = 0; iter < 28; iter += 1) {
+      for (let i = 0; i < visiblePills.length; i += 1) {
+        const a = visiblePills[i];
+        for (let j = i + 1; j < visiblePills.length; j += 1) {
+          const b = visiblePills[j];
+          const ox = a.pillW / 2 + b.pillW / 2 + 6 - Math.abs(a.pillX - b.pillX);
+          const oy = a.pillH / 2 + b.pillH / 2 + 5 - Math.abs(a.pillY - b.pillY);
+          if (ox > 0 && oy > 0) {
+            if (oy <= ox) {
+              const sign = a.pillY <= b.pillY ? -1 : 1;
+              a.pillY += sign * (oy / 2 + 0.5);
+              b.pillY -= sign * (oy / 2 + 0.5);
+            } else {
+              const sign = a.pillX <= b.pillX ? -1 : 1;
+              a.pillX += sign * (ox / 2 + 0.5);
+              b.pillX -= sign * (ox / 2 + 0.5);
+            }
+          }
+        }
+        for (const ob of obstacles) {
+          const ox = a.pillW / 2 + ob.hw - Math.abs(a.pillX - ob.x);
+          const oy = a.pillH / 2 + ob.hh - Math.abs(a.pillY - ob.y);
+          if (ox > 0 && oy > 0) {
+            if (oy <= ox) {
+              const sign = a.pillY <= ob.y ? -1 : 1;
+              a.pillY += sign * oy * 0.85;
+            } else {
+              const sign = a.pillX <= ob.x ? -1 : 1;
+              a.pillX += sign * ox * 0.85;
+            }
+          }
+        }
+        clampPill(a);
+      }
+    }
+    for (const p of visiblePills) {
+      p.pillX = Number(p.pillX.toFixed(1));
+      p.pillY = Number(p.pillY.toFixed(1));
+    }
+
+    return {
+      width: VIEW_W,
+      height: VIEW_H,
+      cx: CX,
+      cy: CY,
+      orbitR,
+      nodeR,
+      centerHub: {
+        boardId,
+        memberName: hubMember ? hubMember.name : '',
+        whaleKind: hubMember ? hubMember.whaleKind || hubMember.kind || 'supervisor-dispatch' : 'supervisor-dispatch',
+        status: hubMember ? hubMember.status || 'active' : 'running',
+        cx: CX,
+        cy: CY,
+        r: HUB_R,
+        pillLabel: hubPillLabel,
+        pillW: hubPillW,
+        pillY: Number((CY + HUB_R + 5).toFixed(1)),
+      },
+      outerMembers,
+      edges,
+    };
+  }
+
   return {
     SONAR_RINGS,
     DIAL_R,
@@ -1250,6 +2148,10 @@ const DshSonarLogic = (() => {
     computeLineageNodeWidth,
     computeBoardNodeWidth,
     computeBoardFlowLayout,
+    computeLineageSwimlaneLayout,
+    classifyBoardMessageTone,
+    extractBoardMessageTag,
+    computeBoardOrbitLayout,
     svgMonoWidth,
     truncateMonoByWidth,
     fitNodeTextUnits,
@@ -2451,6 +3353,80 @@ const DshBoardTreeLogic = (() => {
     };
   }
 
+  function enterBoardFromGraphState(cur, opts = {}) {
+    const c = cur || {};
+    const o = opts || {};
+    const curBoardId = c.selectedBoardId || '';
+    const curChannel = c.boardChannel || '';
+    const boardTabSaved = c.boardFromGraph
+      ? c.boardTabSaved || { selectedBoardId: '', boardAuthor: '', boardChannel: '', boardSearch: '' }
+      : {
+          selectedBoardId: curBoardId,
+          boardAuthor: c.boardAuthor || '',
+          boardChannel: curChannel,
+          boardSearch: c.boardSearch || '',
+        };
+    const nextBoardId = o.boardId || curBoardId;
+    const nextAuthor = String(o.author || '');
+    const needsReload = nextBoardId !== curBoardId || Boolean(curChannel);
+    return {
+      selectedBoardId: nextBoardId,
+      boardAuthor: nextAuthor,
+      boardChannel: '',
+      boardSearch: '',
+      boardFromGraph: true,
+      boardTabSaved,
+      needsReload,
+    };
+  }
+
+  function restoreBoardTabState(cur) {
+    if (!cur?.boardFromGraph) {
+      return { changed: false, needsReload: false };
+    }
+    const saved = cur.boardTabSaved || {
+      selectedBoardId: '',
+      boardAuthor: '',
+      boardChannel: '',
+      boardSearch: '',
+    };
+    const nextBoardId = saved.selectedBoardId || '';
+    const nextChannel = saved.boardChannel || '';
+    const needsReload =
+      nextBoardId !== (cur.selectedBoardId || '') || nextChannel !== (cur.boardChannel || '');
+    return {
+      changed: true,
+      needsReload,
+      selectedBoardId: nextBoardId,
+      boardAuthor: saved.boardAuthor || '',
+      boardChannel: nextChannel,
+      boardSearch: saved.boardSearch || '',
+      boardFromGraph: false,
+      boardTabSaved: null,
+    };
+  }
+
+  function resolveBoardPollTarget(cur) {
+    const c = cur || {};
+    let targetBoardId = '';
+    let channel = '';
+    if (c.activeTab === 'graph' && c.graphView === 'board') {
+      targetBoardId = c.graphBoardId || c.selectedBoardId || c.boards?.[0]?.boardId || '';
+      channel = '';
+    } else if (c.activeTab === 'board') {
+      targetBoardId = c.selectedBoardId || '';
+      channel = targetBoardId ? c.boardChannel || '' : '';
+    } else {
+      return { targetBoardId: '', channel: '', wantBoardData: false, cacheKey: '' };
+    }
+    return {
+      wantBoardData: Boolean(targetBoardId),
+      targetBoardId,
+      channel,
+      cacheKey: targetBoardId ? `${targetBoardId}\0${channel}` : '',
+    };
+  }
+
   return {
     normalizeBoardChannel,
     wsShort,
@@ -2460,6 +3436,9 @@ const DshBoardTreeLogic = (() => {
     computeInitialProviderOrder,
     orderModelProviders,
     applyOptimisticModelPolicy,
+    enterBoardFromGraphState,
+    restoreBoardTabState,
+    resolveBoardPollTarget,
   };
 })();
 if (typeof globalThis !== 'undefined') globalThis.__DSH_BOARD_TREE_LOGIC__ = DshBoardTreeLogic;
@@ -2470,6 +3449,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   const BACKOFF_MS = [2000, 5000, 10000];
   const $ = (id) => document.getElementById(id);
   function isHidden() { return Boolean(document.hidden || window.innerWidth === 0 || window.innerHeight === 0); }
+  function prefersReducedMotion() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch {
+      return false;
+    }
+  }
   const urlParams = new URLSearchParams(location.search);
   const currentConv = () => window.sidecar?.conversationId || urlParams.get('conversationId') || '';
 
@@ -2487,6 +3473,12 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     sonarSelectedPodId: '',
     sonarExpandArchive: false,
     sonarLod: 'standard',
+    lineageZoom: 1,
+    lineagePanX: 0,
+    lineagePanY: 0,
+    boardGraphZoom: 1,
+    boardGraphPanX: 0,
+    boardGraphPanY: 0,
     sessionPlan: null,
     planSig: '',
     projects: [],
@@ -2505,6 +3497,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     teamTasks: [],
     boards: [],
     selectedBoardId: '',
+    graphBoardId: '',
+    boardFromGraph: false,
+    boardTabSaved: null,
     boardChannel: '',
     boardSearch: '',
     boardDirSearch: '',
@@ -2514,6 +3509,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     pendingBoardJump: 0,
     expandedBoardSeqs: new Set(),
     boardData: null,
+    boardDataKey: '',
     boardEtag: '',
     workspaces: [],
     runsEtag: '',
@@ -2563,6 +3559,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   let graphRenderedWidth = 0;
   let sonarLastBaseVb = null;
   let sonarLastLayout = null;
+  let lineageLastLayout = null;
   let sonarSuppressClick = false;
   let sonarDragState = null;
 
@@ -3021,6 +4018,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         belly: '#EFF6FF',
         blush: '#FDA4AF',
         tileBg: '#181D2E',
+        accent: '#F5C542',
         isBoss: true,
       };
     } else if (dept) {
@@ -3033,6 +4031,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           belly: '#F3ECEF',
           blush: '#E5A3AD',
           tileBg: 'color-mix(in srgb, #b88b94 20%, var(--sw-card, #ffffff))',
+          accent: '#E06C75',
           isSupervisor,
           supervisorDept: dept,
         };
@@ -3046,6 +4045,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           belly: sp.belly,
           blush: sp.blush,
           tileBg: 'color-mix(in srgb, ' + sp.tint + ' 20%, var(--sw-card, #ffffff))',
+          accent: sp.tint,
           isSupervisor,
           supervisorDept: dept,
         };
@@ -3059,6 +4059,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         belly: '#F3ECEF',
         blush: '#E5A3AD',
         tileBg: 'color-mix(in srgb, #b88b94 20%, var(--sw-card, #ffffff))',
+        accent: '#E06C75',
       };
     } else {
       const idx = hashNameIndex(name, WHALE_HUES.length);
@@ -3071,6 +4072,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         belly: '#F0F9FF',
         blush: '#FDA4AF',
         tileBg: 'color-mix(in srgb, ' + hsl2hex(h, 76, 60) + ' 18%, var(--sw-card, #ffffff))',
+        accent: hsl2hex(h, 68, 56),
       };
     }
 
@@ -5621,84 +6623,160 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     return DshSonarLogic.clampSonarPan(v);
   }
 
-  function sonarViewBoxString(base, zoom, panX, panY) {
+  function getGraphStageEl() {
+    return document.querySelector('#graph-panel .graph-canvas-stage');
+  }
+
+  function getGraphPanBounds(view, base) {
+    if (view === 'sonar') {
+      return { x: DshSonarLogic.PAN_LIMIT, y: DshSonarLogic.PAN_LIMIT };
+    }
+    return {
+      x: Math.max(220, Math.round((Number(base?.width) || 640) * 0.85)),
+      y: Math.max(220, Math.round((Number(base?.height) || 580) * 0.85)),
+    };
+  }
+
+  function getGraphViewport(view) {
+    if (view === 'lineage') {
+      return { zoom: state.lineageZoom, panX: state.lineagePanX, panY: state.lineagePanY };
+    }
+    if (view === 'board') {
+      return { zoom: state.boardGraphZoom, panX: state.boardGraphPanX, panY: state.boardGraphPanY };
+    }
+    return { zoom: state.sonarZoom, panX: state.sonarPanX, panY: state.sonarPanY };
+  }
+
+  function setGraphViewportFields(view, zoom, panX, panY, base) {
+    const bounds = getGraphPanBounds(view, base);
+    const z = DshSonarLogic.clampSonarZoom(zoom);
+    const px = panX !== undefined ? DshSonarLogic.clampSonarPan(panX, bounds.x) : undefined;
+    const py = panY !== undefined ? DshSonarLogic.clampSonarPan(panY, bounds.y) : undefined;
+    if (view === 'lineage') {
+      state.lineageZoom = z;
+      if (px !== undefined) state.lineagePanX = px;
+      if (py !== undefined) state.lineagePanY = py;
+    } else if (view === 'board') {
+      state.boardGraphZoom = z;
+      if (px !== undefined) state.boardGraphPanX = px;
+      if (py !== undefined) state.boardGraphPanY = py;
+    } else {
+      state.sonarZoom = z;
+      if (px !== undefined) state.sonarPanX = px;
+      if (py !== undefined) state.sonarPanY = py;
+    }
+  }
+
+  function graphViewBoxString(view, base, zoom, panX, panY) {
+    const bounds = getGraphPanBounds(view, base);
     const z = DshSonarLogic.clampSonarZoom(zoom);
     const w = base.width / z;
     const h = base.height / z;
-    const cx = base.x + base.width / 2 + clampSonarPan(panX);
-    const cy = base.y + base.height / 2 + clampSonarPan(panY);
+    const cx = base.x + base.width / 2 + DshSonarLogic.clampSonarPan(panX, bounds.x);
+    const cy = base.y + base.height / 2 + DshSonarLogic.clampSonarPan(panY, bounds.y);
     return `${(cx - w / 2).toFixed(2)} ${(cy - h / 2).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)}`;
   }
 
-  function getSonarBaseVb() {
-    const stage = document.querySelector('#graph-panel .sonar-stage');
+  function getGraphBaseVb(stageEl) {
+    const stage = stageEl || getGraphStageEl();
     if (stage && stage.dataset.baseVb) {
       const parts = stage.dataset.baseVb.split(/\s+/).map(Number);
       if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
         return { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
       }
     }
-    return sonarLastBaseVb;
+    const kind = stage?.dataset?.graphKind || state.graphView || 'sonar';
+    return kind === 'sonar' ? sonarLastBaseVb : null;
   }
 
-  function updateSonarViewBoxDom() {
-    const stage = document.querySelector('#graph-panel .sonar-stage');
+  function updateGraphViewBoxDom(stageEl) {
+    const stage = stageEl || getGraphStageEl();
     if (!stage) return;
-    const svg = stage.querySelector('.sonar-svg');
-    const base = getSonarBaseVb();
+    const kind = stage.dataset.graphKind || state.graphView || 'sonar';
+    const svg = stage.querySelector('.graph-canvas-svg');
+    const base = getGraphBaseVb(stage);
     if (!svg || !base) return;
-    svg.setAttribute('viewBox', sonarViewBoxString(base, state.sonarZoom, state.sonarPanX, state.sonarPanY));
+    const vp = getGraphViewport(kind);
+    svg.setAttribute('viewBox', graphViewBoxString(kind, base, vp.zoom, vp.panX, vp.panY));
     const pct = stage.querySelector('[data-sonar-zoom="reset"]');
-    if (pct) pct.textContent = `${Math.round(DshSonarLogic.clampSonarZoom(state.sonarZoom) * 100)}%`;
+    if (pct) pct.textContent = `${Math.round(DshSonarLogic.clampSonarZoom(vp.zoom) * 100)}%`;
   }
 
-  function applySonarViewState(nextZoom, nextPanX, nextPanY) {
-    state.sonarZoom = DshSonarLogic.clampSonarZoom(nextZoom);
-    if (nextPanX !== undefined) state.sonarPanX = clampSonarPan(nextPanX);
-    if (nextPanY !== undefined) state.sonarPanY = clampSonarPan(nextPanY);
-    const nextLod = DshSonarLogic.getSonarLod(state.sonarZoom);
-    if (nextLod !== state.sonarLod) {
-      state.sonarLod = nextLod;
-      renderGraphTab();
-    } else {
-      updateSonarViewBoxDom();
+  function applyGraphViewState(nextZoom, nextPanX, nextPanY, stageEl) {
+    const stage = stageEl || getGraphStageEl();
+    const kind = stage?.dataset?.graphKind || state.graphView || 'sonar';
+    const base = getGraphBaseVb(stage);
+    setGraphViewportFields(kind, nextZoom, nextPanX, nextPanY, base);
+    if (kind === 'sonar') {
+      const nextLod = DshSonarLogic.getSonarLod(state.sonarZoom);
+      if (nextLod !== state.sonarLod) {
+        state.sonarLod = nextLod;
+        renderGraphTab();
+        return;
+      }
     }
+    updateGraphViewBoxDom(stage);
   }
 
-  function setSonarZoom(nextZoom, anchor) {
-    const base = anchor?.base || getSonarBaseVb();
-    const oldZoom = DshSonarLogic.clampSonarZoom(state.sonarZoom);
+  function setGraphZoom(nextZoom, anchor) {
+    const stage = anchor?.stage || getGraphStageEl();
+    const kind = stage?.dataset?.graphKind || state.graphView || 'sonar';
+    const base = anchor?.base || getGraphBaseVb(stage);
+    if (!base) return;
+    const vp = getGraphViewport(kind);
+    const oldZoom = DshSonarLogic.clampSonarZoom(vp.zoom);
     const newZoom = DshSonarLogic.clampSonarZoom(nextZoom);
-    if (!base || Math.abs(newZoom - oldZoom) < 0.0001) return;
-    let panX = clampSonarPan(state.sonarPanX);
-    let panY = clampSonarPan(state.sonarPanY);
+    if (Math.abs(newZoom - oldZoom) < 0.0001) return;
+    const bounds = getGraphPanBounds(kind, base);
+    let panX = DshSonarLogic.clampSonarPan(vp.panX, bounds.x);
+    let panY = DshSonarLogic.clampSonarPan(vp.panY, bounds.y);
     if (anchor) {
       const oldW = base.width / oldZoom;
       const oldH = base.height / oldZoom;
       const newW = base.width / newZoom;
       const newH = base.height / newZoom;
-      panX = clampSonarPan(panX + (anchor.fx - 0.5) * (oldW - newW));
-      panY = clampSonarPan(panY + (anchor.fy - 0.5) * (oldH - newH));
+      panX = DshSonarLogic.clampSonarPan(panX + (anchor.fx - 0.5) * (oldW - newW), bounds.x);
+      panY = DshSonarLogic.clampSonarPan(panY + (anchor.fy - 0.5) * (oldH - newH), bounds.y);
     }
-    applySonarViewState(newZoom, panX, panY);
+    applyGraphViewState(newZoom, panX, panY, stage);
+  }
+
+  function sonarViewBoxString(base, zoom, panX, panY) {
+    return graphViewBoxString('sonar', base, zoom, panX, panY);
+  }
+
+  function getSonarBaseVb() {
+    return getGraphBaseVb();
+  }
+
+  function updateSonarViewBoxDom() {
+    updateGraphViewBoxDom();
+  }
+
+  function applySonarViewState(nextZoom, nextPanX, nextPanY) {
+    applyGraphViewState(nextZoom, nextPanX, nextPanY);
+  }
+
+  function setSonarZoom(nextZoom, anchor) {
+    setGraphZoom(nextZoom, anchor);
   }
 
   function selectSonarPodInPlace(podId) {
     state.sonarSelectedPodId = podId || '';
     const isBoss = podId === DshSonarLogic.BOSS_NODE_ID;
-    const stage = document.querySelector('#graph-panel .sonar-stage');
-    if (stage) {
-      stage.querySelectorAll('.sonar-pod').forEach((el) => {
+    const panel = $('graph-panel');
+    if (panel) {
+      panel.querySelectorAll('.sonar-pod').forEach((el) => {
         el.classList.toggle('is-selected', Boolean(podId) && !isBoss && el.dataset.podId === podId);
       });
-      stage.querySelectorAll('.sonar-boss').forEach((el) => {
+      panel.querySelectorAll('.sonar-boss, .ln-boss').forEach((el) => {
         el.classList.toggle('is-selected', isBoss);
       });
     }
     const slot = document.querySelector('#graph-panel .sonar-inspector-slot');
     if (slot) {
       if (isBoss) {
-        slot.innerHTML = renderSonarBossInspector(sonarLastLayout);
+        slot.innerHTML = renderSonarBossInspector(sonarLastLayout || lineageLastLayout);
       } else {
         const node =
           podId && sonarLastLayout && Array.isArray(sonarLastLayout.nodes)
@@ -6228,8 +7306,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       ? `<button type="button" class="sonar-wave-hint" data-sonar-switch-all title="Switch to All history">1 in latest wave · View all (${state.runs.length})</button>`
       : '';
     return `
-      <div class="sonar-stage" data-sonar-lod="${esc(lod)}" data-base-vb="${esc(`${base.x} ${base.y} ${base.width} ${base.height}`)}">
-        <svg class="sonar-svg" viewBox="${esc(vbStr)}" role="img" aria-label="Sonar whale pod radar">${stageSvg}</svg>
+      <div class="sonar-stage graph-canvas-stage" data-graph-kind="sonar" data-sonar-lod="${esc(lod)}" data-base-vb="${esc(`${base.x} ${base.y} ${base.width} ${base.height}`)}">
+        <svg class="sonar-svg graph-canvas-svg" viewBox="${esc(vbStr)}" role="img" aria-label="Sonar whale pod radar">${stageSvg}</svg>
         ${renderSonarZoomBarHtml(zoom)}
         ${waveHint}
       </div>
@@ -6240,360 +7318,392 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
   function renderClusterGraph() { return renderSonarGraph(); }
 
+  function safeSvgClipId(prefix, rawKey) {
+    const s = String(rawKey || 'node');
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i += 1) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${prefix}${s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28)}-${(h >>> 0).toString(36)}`;
+  }
+
   function renderLineageGraph() {
     const runs = filteredGraphRuns();
     const plan = state.sessionPlan;
     if (runs.length === 0 && !plan?.supervisorName && !(Array.isArray(plan?.threads) && plan.threads.length > 0)) {
+      lineageLastLayout = null;
       return `<div class="feed-empty"><div class="feed-empty-title">No DSH runs in scope yet</div><div>Dispatch a worker or swarm to visualize execution lineage.</div></div>`;
     }
-    const PAD = 20;
-    const HEAD_H = 26;
-    const NODE_H = 46;
-    const ROW_GAP = 14;
-    const LANE_GAP = 28;
-    const GROUP_GAP = 22;
-    const BLOCK_GAP = 10;
+    const fallbackTitle = String(plan?.title || state.conversationTitle || 'Swarm').trim() || 'Swarm';
+    const pods = DshSonarLogic.buildClustersOrThreads(runs, plan, fallbackTitle).filter(
+      (c) => (Array.isArray(c.runs) && c.runs.length > 0) || (c.kind === 'plan' && c.total > 0),
+    );
+    const layout = DshSonarLogic.computeLineageSwimlaneLayout(pods, {
+      runs,
+      plan,
+      teamTasks: state.teamTasks,
+    });
+    lineageLastLayout = { boss: layout.boss, totalRuns: runs.length };
+    const base = { x: 0, y: 0, width: layout.width, height: layout.height };
+    setGraphViewportFields('lineage', state.lineageZoom, state.lineagePanX, state.lineagePanY, base);
+    const vbStr = graphViewBoxString('lineage', base, state.lineageZoom, state.lineagePanX, state.lineagePanY);
+    const reducedMotion = prefersReducedMotion();
 
-    const bossNode = {
-      id: 'boss',
-      kind: 'boss',
-      label: 'Boss / Session',
-      sub: state.conversationTitle || plan?.title || 'DSH Collab',
-      status: runs.some((r) => isActiveStatus(r.status)) ? 'RUNNING' : '',
-      title: state.conversationTitle || 'Boss (Session)',
-      w: 0,
-      h: NODE_H,
-      x: PAD,
-      y: 0,
-    };
+    const boss = layout.boss;
+    const bossSelected = state.sonarSelectedPodId === DshSonarLogic.BOSS_NODE_ID;
+    const bossWhale = renderPixelWhaleSvg('boss', 'boss', 'running', { innerOnly: true });
+    const bossPillY = boss.r - 1;
+    const bossPillH = 18;
+    const clipDefs = [];
 
-    const supNodes = [];
-    const supByKey = new Map();
-    const addSup = (key, label, taskId) => {
-      if (supByKey.has(key)) return supByKey.get(key);
-      const node = {
-        id: `sup:${key}`,
-        kind: 'supervisor',
-        label,
-        sub: 'Supervisor',
-        taskId: taskId || '',
-        title: label,
-        w: 0,
-        h: NODE_H,
-      };
-      supNodes.push(node);
-      supByKey.set(key, node);
-      return node;
-    };
-    if (plan?.supervisorName) addSup(`plan:${plan.supervisorName}`, plan.supervisorName, '');
-    const runSupNode = new Map();
-    for (const r of runs) {
-      if (r.lineageRole && r.lineageRole !== 'direct') {
-        const key = r.subagentConversationId || r.lineageLabel || r.lineageRole || r.taskId;
-        const node = addSup(
-          key,
-          formatAgySubagentLabel(r.lineageLabel || r.subagentLabel || r.subagentConversationId || r.lineageRole),
-          r.taskId,
+    const curvesHtml = layout.lanes
+      .map((lane, lIdx) => {
+        const c = lane.bossCurve;
+        if (!c) return '';
+        const curveId = `ln-curve-${lIdx}`;
+        let dotHtml = '';
+        if (reducedMotion) {
+          if (c.tone === 'active' || c.tone === 'waiting') {
+            dotHtml = `<circle class="ln-pulse-dot is-${esc(c.tone)}" cx="${c.dotX}" cy="${c.dotY}" r="3.2"/>`;
+          }
+        } else {
+          const r =
+            c.tone === 'active' ? 3.2 : c.tone === 'waiting' ? 3.0 : c.tone === 'failed' ? 2.5 : 2.3;
+          const dur =
+            c.tone === 'active' ? '2.4s' : c.tone === 'waiting' ? '3.0s' : c.tone === 'failed' ? '4.0s' : '4.8s';
+          const begin = `${(lIdx * 0.45).toFixed(2)}s`;
+          dotHtml = `<circle class="ln-flow-dot is-${esc(c.tone)}" cx="0" cy="0" r="${r}"><animateMotion dur="${dur}" begin="${begin}" repeatCount="indefinite"><mpath href="#${curveId}"/></animateMotion></circle>`;
+        }
+        return `<path id="${curveId}" class="ln-curve is-${esc(c.tone)}" d="${c.d}"/>${dotHtml}`;
+      })
+      .join('');
+
+    const lanesHtml = layout.lanes
+      .map((lane, lIdx) => {
+        const laneClipId = safeSvgClipId('ln-clip-', `lane-${lIdx}-${lane.id}`);
+        const badgeReserve = lane.rightBadgeText
+          ? Math.min(180, Math.ceil(DshSonarLogic.svgMonoWidth(lane.rightBadgeText) * 6.4) + 18)
+          : 0;
+        const titleMaxPx = Math.max(80, lane.w - 32 - badgeReserve);
+        const titleText = DshSonarLogic.truncateSvgByWidth(
+          lane.title,
+          DshSonarLogic.fitNodeTextUnits(titleMaxPx, 'label'),
         );
-        runSupNode.set(r.taskId, node);
-      }
-    }
+        clipDefs.push(
+          `<clipPath id="${laneClipId}"><rect x="${lane.x + 14}" y="${lane.y + 4}" width="${titleMaxPx}" height="22"/></clipPath>`,
+        );
 
-    const subagentsByParent = new Map();
-    const allSubagents = [];
-    for (const r of runs) {
-      const list = [];
-      for (const m of r.members || []) {
-        if (m.kind !== 'subagent') continue;
-        const node = {
-          id: `sub:${r.taskId}:${m.id || m.sessionId || m.name}`,
-          kind: 'subagent',
-          label: m.name ? `@${m.name}` : 'DSH Subagent',
-          sub: formatCompactModel('', m.model, '') || formatRoleKindLabel(m.kind) || 'DSH Subagent',
-          status: m.status,
-          taskId: r.taskId,
-          title: `${m.name || 'DSH Subagent'} · ${formatStatusLabel(m.status)}`,
-          parentRunTaskId: r.taskId,
-          w: 0,
-          h: NODE_H,
-        };
-        list.push(node);
-        allSubagents.push(node);
-      }
-      subagentsByParent.set(r.taskId, list);
-    }
+        const innerLinksHtml = lane.innerLinks
+          .map((lnk) =>
+            lnk.type === 'row'
+              ? `<line class="ln-inner-link" x1="${lnk.x1}" y1="${lnk.y1}" x2="${lnk.x2}" y2="${lnk.y2}"/>`
+              : `<path class="ln-inner-link" d="${lnk.d}"/>`,
+          )
+          .join('');
 
-    const hasSupCol = supNodes.length > 0;
-    const hasSubCol = allSubagents.length > 0;
-    const colCount = 2 + (hasSupCol ? 1 : 0) + (hasSubCol ? 1 : 0);
-    const NODE_W = DshSonarLogic.computeLineageNodeWidth(colCount);
-    const COL_GAP = colCount >= 4 ? 44 : 56;
-    const width = PAD * 2 + colCount * NODE_W + Math.max(0, colCount - 1) * COL_GAP;
+        const cardsHtml = lane.cards
+          .map((card, cIdx) => {
+            const cardClipId = safeSvgClipId('ln-clip-', `card-${lIdx}-${cIdx}-${card.id}`);
+            const textAvailPx = card.w - 50 - 12;
+            const nameText = DshSonarLogic.truncateSvgByWidth(
+              card.label,
+              DshSonarLogic.fitNodeTextUnits(textAvailPx, 'label'),
+            );
+            const statusText = DshSonarLogic.truncateSvgByWidth(
+              card.statusText,
+              Math.max(6, Math.floor(textAvailPx / 5.9)),
+            );
+            clipDefs.push(
+              `<clipPath id="${cardClipId}"><rect x="48" y="4" width="${textAvailPx + 4}" height="${card.h - 8}"/></clipPath>`,
+            );
+            const wRole = DshWhaleLogic.resolveWhaleRole({
+              name: card.name,
+              role: card.role,
+              kind: card.kind,
+              lineageRole: card.lineageRole,
+            });
+            const pal = whalePalette(card.name, wRole.whaleKind, card.status);
+            const accent = card.isPlaceholder ? 'var(--sw-fg-faint)' : pal.accent;
+            const whaleInner = card.isPlaceholder
+              ? ''
+              : renderPixelWhaleSvg(card.name, wRole.whaleKind, card.status, { innerOnly: true });
+            const compactModel = formatCompactModel(card.provider, card.model, card.reasoningEffort);
+            const durText = card.durationMs ? formatDuration(card.durationMs) : '';
+            const titleParts = [card.label, card.role, compactModel, formatStatusLabel(card.status), durText].filter(Boolean);
+            const clickable = Boolean(card.taskId && !card.isPlaceholder);
+            const attrs = clickable ? ` data-task-id="${esc(card.taskId)}" tabindex="0" role="button"` : '';
+            const cls = `ln-card is-${esc(card.statusTone)}${card.isPlaceholder ? ' is-placeholder' : ''}${card.isSubagent ? ' is-subagent' : ''}`;
+            const whaleHtml = card.isPlaceholder
+              ? `<circle class="ln-placeholder-dot" cx="27" cy="${card.h / 2}" r="7"/>`
+              : `<g class="ln-whale" transform="translate(10,12) scale(1.35)" shape-rendering="crispEdges">${whaleInner}</g>`;
+            return `<g class="${cls}"${attrs} transform="translate(${card.x},${card.y})" style="--card-accent:${esc(accent)}">
+              <title>${esc(titleParts.join(' · '))}</title>
+              <rect class="ln-card-box" width="${card.w}" height="${card.h}" rx="10"/>
+              ${whaleHtml}
+              <g clip-path="url(#${cardClipId})">
+                <text class="ln-card-name" x="50" y="21">${esc(nameText)}</text>
+                <text class="ln-card-status is-${esc(card.statusTone)}" x="50" y="37">${esc(statusText)}</text>
+              </g>
+            </g>`;
+          })
+          .join('');
 
-    const bossColX = PAD;
-    let colIdx = 1;
-    let supColX = -1;
-    if (hasSupCol) {
-      supColX = PAD + colIdx * (NODE_W + COL_GAP);
-      colIdx += 1;
-    }
-    const workerColX = PAD + colIdx * (NODE_W + COL_GAP);
-    colIdx += 1;
-    const subColX = hasSubCol ? PAD + colIdx * (NODE_W + COL_GAP) : -1;
+        return `<g class="ln-lane is-${esc(lane.status)}">
+          <rect class="ln-lane-box" x="${lane.x}" y="${lane.y}" width="${lane.w}" height="${lane.h}" rx="14"/>
+          <title>${esc(`${lane.title} · ${lane.done}/${lane.total}`)}</title>
+          <text class="ln-lane-title" x="${lane.x + 16}" y="${lane.y + 19}" clip-path="url(#${laneClipId})">${esc(titleText)}</text>
+          ${lane.rightBadgeText ? `<text class="ln-lane-badge is-${esc(lane.rightBadgeTone)}" x="${lane.x + lane.w - 16}" y="${lane.y + 19}" text-anchor="end">${esc(lane.rightBadgeText)}</text>` : ''}
+          ${innerLinksHtml}
+          ${cardsHtml}
+        </g>`;
+      })
+      .join('');
 
-    const tuneNode = (node) => {
-      node.w = NODE_W;
-      node.h = NODE_H;
-      return node;
-    };
-    tuneNode(bossNode);
-    for (const s of supNodes) tuneNode(s);
-    for (const s of allSubagents) tuneNode(s);
-
-    const workerNodes = [];
-    const runNodeByTask = new Map();
-    const directWorkers = [];
-    const supervisedBySup = new Map();
-    for (const s of supNodes) supervisedBySup.set(s, []);
-    for (const r of runs) {
-      const workerStatusLabel = formatStatusLabel(r.status);
-      const workerSub =
-        formatCompactModel(r.provider || '', r.model || '', r.reasoningEffort || '') || workerStatusLabel;
-      const workerTitleParts = [cleanRunTitle(r), workerSub];
-      if (workerStatusLabel && workerStatusLabel !== workerSub) workerTitleParts.push(workerStatusLabel);
-      const node = {
-        id: `run:${r.taskId}`,
-        kind: 'worker',
-        label: r.memberName ? `@${r.memberName}` : cleanRunTitle(r) || 'DSH Run',
-        sub: workerSub,
-        status: r.status,
-        taskId: r.taskId,
-        title: workerTitleParts.filter(Boolean).join(' · '),
-        w: NODE_W,
-        h: NODE_H,
-        x: 0,
-        y: 0,
-      };
-      workerNodes.push(node);
-      runNodeByTask.set(r.taskId, node);
-      const sup = runSupNode.get(r.taskId);
-      if (sup) supervisedBySup.get(sup).push(node);
-      else directWorkers.push(node);
-    }
-
-    const nodesTop = PAD + HEAD_H;
-    const layoutBlocks = (workerList, startY) => {
-      if (workerList.length === 0) return 0;
-      let cursor = startY;
-      for (const w of workerList) {
-        const subs = subagentsByParent.get(w.taskId) || [];
-        const rows = Math.max(1, subs.length);
-        const blockH = rows * NODE_H + (rows - 1) * ROW_GAP;
-        w.x = workerColX;
-        w.y = cursor + (blockH - NODE_H) / 2;
-        subs.forEach((s, si) => {
-          s.x = subColX >= 0 ? subColX : workerColX + NODE_W + COL_GAP;
-          s.y = cursor + si * (NODE_H + ROW_GAP);
-        });
-        cursor += blockH + BLOCK_GAP;
-      }
-      return cursor - BLOCK_GAP - startY;
-    };
-
-    const upperTop = nodesTop;
-    const upperH = layoutBlocks(directWorkers, upperTop);
-    const lowerTop = upperH > 0 ? upperTop + upperH + (hasSupCol ? LANE_GAP : 0) : nodesTop;
-    let lowerCursor = lowerTop;
-    for (const sup of supNodes) {
-      const groupWorkers = supervisedBySup.get(sup) || [];
-      sup.x = supColX >= 0 ? supColX : PAD + NODE_W + COL_GAP;
-      let groupH = NODE_H;
-      if (groupWorkers.length > 0) {
-        groupH = layoutBlocks(groupWorkers, lowerCursor);
-      }
-      sup.y = lowerCursor + (groupH - NODE_H) / 2;
-      lowerCursor += groupH + GROUP_GAP;
-    }
-    const lowerH = supNodes.length > 0 ? lowerCursor - GROUP_GAP - lowerTop : 0;
-    bossNode.x = bossColX;
-    bossNode.y = upperH > 0 ? upperTop + (upperH - NODE_H) / 2 : nodesTop;
-
-    let contentBottom = Math.max(bossNode.y + NODE_H, nodesTop + (upperH > 0 ? upperH : NODE_H));
-    if (lowerH > 0) contentBottom = Math.max(contentBottom, lowerTop + lowerH);
-    for (const s of supNodes) contentBottom = Math.max(contentBottom, s.y + NODE_H);
-    for (const w of workerNodes) contentBottom = Math.max(contentBottom, w.y + NODE_H);
-    for (const s of allSubagents) contentBottom = Math.max(contentBottom, s.y + NODE_H);
-    const height = Math.ceil(contentBottom + PAD);
-
-    const columns = [{ key: 'boss', title: 'Boss / Session', x: bossColX }];
-    if (hasSupCol) columns.push({ key: 'sup', title: 'Supervisors / AGY Subagents', x: supColX });
-    columns.push({ key: 'workers', title: 'DSH Workers', x: workerColX });
-    if (hasSubCol) columns.push({ key: 'subagents', title: 'DSH Subagents', x: subColX });
-
-    const edges = [];
-    for (const sup of supNodes) edges.push({ from: bossNode, to: sup, cls: '' });
-    for (const w of workerNodes) {
-      const sup = runSupNode.get(w.taskId);
-      edges.push({ from: sup || bossNode, to: w, cls: '' });
-    }
-    for (const s of allSubagents) {
-      const parent = runNodeByTask.get(s.parentRunTaskId);
-      if (parent) edges.push({ from: parent, to: s, cls: '' });
-    }
-    const allNodes = [bossNode, ...supNodes, ...workerNodes, ...allSubagents];
+    const bossSvg = `<g class="ln-boss${bossSelected ? ' is-selected' : ''}" data-boss-hub="1" transform="translate(${boss.x},${boss.y})" tabindex="0" role="button" aria-label="Boss session overview">
+      <title>${esc(`Boss / Session · ${boss.done}/${boss.total} done — Click for session overview`)}</title>
+      <circle class="ln-boss-halo-2" r="${boss.r + 12}"/>
+      <circle class="ln-boss-halo" r="${boss.r + 7}"/>
+      <circle class="ln-boss-disc" r="${boss.r}"/>
+      <circle class="sonar-star" cx="-18" cy="-16" r="1.2" fill="#FEF08A"/>
+      <circle class="sonar-star" cx="18" cy="-19" r="1.0" fill="#BAE6FD"/>
+      <circle class="sonar-star" cx="21" cy="11" r="0.9" fill="rgba(255,255,255,0.45)"/>
+      <circle class="sonar-star" cx="-15" cy="17" r="0.9" fill="rgba(255,255,255,0.45)"/>
+      <g transform="translate(-23.1,-18.9) scale(2.1)" shape-rendering="crispEdges">${bossWhale}</g>
+      <g class="ln-boss-caption">
+        <rect class="ln-boss-pill-bg" x="${(-boss.pillW / 2).toFixed(1)}" y="${(bossPillY - bossPillH / 2).toFixed(1)}" width="${boss.pillW}" height="${bossPillH}" rx="${bossPillH / 2}"/>
+        <text class="ln-boss-pill-text" x="0" y="${(bossPillY + 3.5).toFixed(1)}" text-anchor="middle">${esc(boss.pillLabel)}</text>
+      </g>
+    </g>`;
 
     const svg = `
-      <svg class="graph-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Execution lineage graph">
+      <svg class="lineage-svg graph-canvas-svg" viewBox="${esc(vbStr)}" role="img" aria-label="Execution lineage graph">
         <defs>
-          <marker id="lineage-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path class="graph-arrow-head" d="M0 0L10 5L0 10Z"/>
-          </marker>
+          <filter id="ln-glow-active" x="-30%" y="-30%" width="160%" height="160%">
+            <feGaussianBlur stdDeviation="2.4" result="blur"/>
+            <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+          <filter id="ln-glow-boss" x="-30%" y="-30%" width="160%" height="160%">
+            <feGaussianBlur stdDeviation="3.2" result="blur"/>
+            <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+          ${clipDefs.join('')}
         </defs>
-        ${columns.map((col) => `<text class="graph-col-label" x="${col.x}" y="${PAD + 12}">${esc(col.title)}</text>`).join('')}
-        ${edges.map((e) => svgEdgePath(e.from, e.to, e.cls, ' marker-end="url(#lineage-arrow)"')).join('')}
-        ${allNodes.map(svgNodeHtml).join('')}
+        <g class="ln-curves">${curvesHtml}</g>
+        <g class="ln-lanes">${lanesHtml}</g>
+        ${bossSvg}
       </svg>
     `;
     const legend = `
-      <div class="graph-legend">
+      <div class="graph-legend lineage-legend">
         <span><span class="status-dot running" aria-hidden="true"></span>Running</span>
-        <span><span class="status-dot waiting" aria-hidden="true"></span>Waiting / Needs you</span>
-        <span><span class="status-dot completed" aria-hidden="true"></span>Completed</span>
+        <span><span class="status-dot waiting" aria-hidden="true"></span>Waiting / Help</span>
+        <span><span class="ln-legend-dot is-done" aria-hidden="true"></span>Done</span>
         <span><span class="status-dot failed" aria-hidden="true"></span>Failed</span>
-        <span><svg width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><path class="graph-edge" d="M1 4h24" fill="none"/></svg>Delegation</span>
-        <span><svg width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><path class="graph-edge is-dep" d="M1 4h24" fill="none"/></svg>blockedBy</span>
+        <span><svg width="26" height="8" viewBox="0 0 26 8" aria-hidden="true"><path class="ln-curve is-active" d="M1 4h24" fill="none"/></svg>Active lane</span>
+        <span><svg width="26" height="8" viewBox="0 0 26 8" aria-hidden="true"><path class="ln-curve is-done" d="M1 4h24" fill="none"/></svg>Completed lane</span>
+        <span><svg width="26" height="8" viewBox="0 0 26 8" aria-hidden="true"><path class="ln-inner-link" d="M1 4h24" fill="none"/></svg>Thread flow</span>
       </div>
     `;
+    const bossInspectorHtml = bossSelected ? renderSonarBossInspector(lineageLastLayout) : '';
     const dag = renderTeamTasksDag();
-    return `<div class="graph-wrap">${svg}</div>${legend}${dag}`;
+    return `<div class="lineage-stage graph-canvas-stage" data-graph-kind="lineage" data-base-vb="0 0 ${layout.width} ${layout.height}">${svg}${renderSonarZoomBarHtml(state.lineageZoom)}</div>${legend}<div class="sonar-inspector-slot">${bossInspectorHtml}</div>${dag}`;
   }
 
   function renderBoardFlowGraph() {
-    const activeSummary = state.boards.find((b) => b.boardId === state.selectedBoardId) || state.boards[0] || null;
-    const targetBoardId = state.selectedBoardId || activeSummary?.boardId || '';
+    const targetBoardId = state.graphBoardId || state.selectedBoardId || state.boards[0]?.boardId || '';
+    const activeSummary = state.boards.find((b) => b.boardId === targetBoardId) || state.boards[0] || null;
+    const expectedKey = targetBoardId ? `${targetBoardId}\0` : '';
     const data =
-      state.boardData && (!state.boardData.boardId || state.boardData.boardId === targetBoardId)
+      state.boardData &&
+      (state.boardDataKey === expectedKey ||
+        (!state.boardDataKey && (!state.boardData.boardId || state.boardData.boardId === targetBoardId)))
         ? state.boardData
         : null;
     if (!data) {
       return `<div class="feed-empty"><div class="feed-empty-title">Loading board flow…</div><div>Reading ${esc(targetBoardId || 'board')} messages and mentions.</div></div>`;
     }
-    const members = data.members && data.members.length ? data.members : activeSummary?.members || [];
-    const msgs = Array.isArray(data.messages) ? data.messages : [];
-    const names = [];
-    const memberStatus = new Map();
-    const addName = (name, status) => {
-      const clean = String(name || '').trim();
-      if (!clean) return;
-      if (!names.includes(clean)) names.push(clean);
-      if (status && !memberStatus.has(clean)) memberStatus.set(clean, status);
-    };
-    for (const m of members) addName(m.name, m.status);
-    for (const msg of msgs) addName(msg.author, msg.authorKind === 'boss' ? 'active' : '');
-    const edgeMap = new Map();
-    const addEdge = (fromRaw, toRaw, isHelp) => {
-      const from = String(fromRaw || '').trim();
-      let to = String(toRaw || '').trim();
-      if (to.startsWith('@')) to = to.slice(1);
-      if (!from || !to || to === 'all' || to.startsWith('#') || to === from) return;
-      addName(to, '');
-      const key = `${from}->${to}`;
-      const cur = edgeMap.get(key) || { from, to, count: 0, help: false };
-      cur.count += 1;
-      if (isHelp) cur.help = true;
-      edgeMap.set(key, cur);
-    };
-    for (const m of msgs) {
-      const isHelp = m.kind === 'help';
-      const mentions =
-        Array.isArray(m.mentions) && m.mentions.length > 0
-          ? m.mentions
-          : (String(m.body || '').match(/(^|[\s,;(])@[A-Za-z0-9][A-Za-z0-9._-]{0,63}/g) || []).map((s) =>
-              s.replace(/^[\s,;(]+/, ''),
-            );
-      for (const mention of mentions) addEdge(m.author, mention, isHelp);
-    }
-    if (names.length === 0) {
-      return `<div class="feed-empty"><div class="feed-empty-title">No board members yet</div><div>Messages and @mentions on #${esc(state.selectedBoardId || 'board')} will map the communication flow.</div></div>`;
-    }
-
-    const { nodeW: NODE_W, nodeH: NODE_H, width, height, pos } = DshSonarLogic.computeBoardFlowLayout(names);
-
-    const edgesHtml = [];
-    for (const e of edgeMap.values()) {
-      const a = pos.get(e.from);
-      const b = pos.get(e.to);
-      if (!a || !b) continue;
-      const dx = b.cx - a.cx;
-      const dy = b.cy - a.cy;
-      const len = Math.hypot(dx, dy) || 1;
-      const ux = dx / len;
-      const uy = dy / len;
-      const halfW = NODE_W / 2 + 2;
-      const halfH = NODE_H / 2 + 2;
-      const tx = Math.abs(ux) > 1e-6 ? halfW / Math.abs(ux) : Infinity;
-      const ty = Math.abs(uy) > 1e-6 ? halfH / Math.abs(uy) : Infinity;
-      const trim = Math.min(tx, ty);
-      const sx = a.cx + ux * trim;
-      const sy = a.cy + uy * trim;
-      const ex = b.cx - ux * trim;
-      const ey = b.cy - uy * trim;
-      const mx = (sx + ex) / 2;
-      const my = (sy + ey) / 2;
-      const curve = 14;
-      const qx = mx - uy * curve;
-      const qy = my + ux * curve;
-      const sw = Math.min(6, 1.2 + Math.log2(e.count + 1) * 0.9).toFixed(2);
-      const cls = `graph-edge${e.help ? ' is-help' : ''}`;
-      const marker = e.help ? 'board-arrow-help' : 'board-arrow';
-      edgesHtml.push(
-        `<path class="${cls}" d="M${Math.round(sx)} ${Math.round(sy)} Q${Math.round(qx)} ${Math.round(qy)} ${Math.round(ex)} ${Math.round(ey)}" fill="none" stroke-width="${sw}" marker-end="url(#${marker})"/>`,
+    const rawMembers = data.members && data.members.length ? data.members : activeSummary?.members || [];
+    const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
+    const enrichedMembers = rawMembers.map((m) => {
+      const resolved = DshWhaleLogic.resolveBoardAuthorRole(
+        m.name,
+        m.kind,
+        rawMembers,
+        state.members,
+        state.runs,
       );
-    }
+      return {
+        ...m,
+        whaleKind: resolved.whaleKind,
+        role: m.role || '',
+      };
+    });
+    const enrichedMsgs = rawMsgs.map((msg) => {
+      const resolved = DshWhaleLogic.resolveBoardAuthorRole(
+        msg.author,
+        msg.authorKind,
+        rawMembers,
+        state.members,
+        state.runs,
+      );
+      return { ...msg, authorWhaleKind: resolved.whaleKind };
+    });
 
-    const nodeHtml = names
-      .map((name, idx) => {
-        const p = pos.get(name);
-        const st = memberStatus.get(name) || '';
-        const mappedStatus = st === 'needs_assistance' ? 'WAITING_QUESTION' : st === 'active' ? 'RUNNING' : st;
-        const sub = st ? String(st).replace(/_/g, ' ') : '';
-        return svgNodeHtml({
-          id: `board:${idx}:${name}`,
-          x: p.x,
-          y: p.y,
-          w: NODE_W,
-          h: NODE_H,
-          label: `@${name}`,
-          sub,
-          status: mappedStatus,
-          boardAuthor: name,
-          title: sub ? `@${name} · ${sub}` : `@${name}`,
-          cls: `graph-node-board${state.boardAuthor === name ? ' is-active' : ''}`,
+    const layout = DshSonarLogic.computeBoardOrbitLayout({
+      boardId: targetBoardId,
+      members: enrichedMembers,
+      messages: enrichedMsgs,
+    });
+    if (layout.outerMembers.length === 0 && !layout.centerHub.memberName && rawMsgs.length === 0) {
+      return `<div class="feed-empty"><div class="feed-empty-title">No board members yet</div><div>Messages and @mentions on #${esc(targetBoardId || 'board')} will map the communication flow.</div></div>`;
+    }
+    const base = { x: 0, y: 0, width: layout.width, height: layout.height };
+    setGraphViewportFields('board', state.boardGraphZoom, state.boardGraphPanX, state.boardGraphPanY, base);
+    const vbStr = graphViewBoxString('board', base, state.boardGraphZoom, state.boardGraphPanX, state.boardGraphPanY);
+    const reducedMotion = prefersReducedMotion();
+
+    const clipDefs = [];
+    const spokesHtml = layout.outerMembers
+      .map(
+        (m) =>
+          `<line class="bo-spoke" x1="${layout.cx}" y1="${layout.cy}" x2="${m.cx}" y2="${m.cy}"/>`,
+      )
+      .join('');
+
+    const arcsHtml = layout.edges
+      .map((e, idx) => {
+        const arcId = `bo-arc-${idx}`;
+        let dotHtml;
+        if (reducedMotion) {
+          dotHtml = `<circle class="bo-arc-dot is-${esc(e.tone)}" cx="${e.dotX}" cy="${e.dotY}" r="3.4"/>`;
+        } else {
+          const dur = e.tone === 'help' ? '2.2s' : e.tone === 'done' ? '3.8s' : '3.2s';
+          const begin = `${(idx * 0.42).toFixed(2)}s`;
+          dotHtml = `<circle class="bo-arc-dot is-${esc(e.tone)}" cx="0" cy="0" r="3.4"><animateMotion dur="${dur}" begin="${begin}" repeatCount="indefinite"><mpath href="#${arcId}"/></animateMotion></circle>`;
+        }
+        return `<path id="${arcId}" class="bo-arc is-${esc(e.tone)} kind-${esc(e.kind)}" d="${e.pathD}" fill="none"/>${dotHtml}`;
+      })
+      .join('');
+
+    const pillsHtml = layout.edges
+      .filter((e) => e.showPill)
+      .map((e, idx) => {
+        const clipId = safeSvgClipId('bo-clip-', `pill-${idx}-${e.seq}-${e.key}`);
+        const px = e.pillX - e.pillW / 2;
+        const py = e.pillY - e.pillH / 2;
+        clipDefs.push(
+          `<clipPath id="${clipId}"><rect x="${(px + 6).toFixed(1)}" y="${py.toFixed(1)}" width="${Math.max(16, e.pillW - 12)}" height="${e.pillH}" rx="${(e.pillH / 2).toFixed(1)}"/></clipPath>`,
+        );
+        const titleText = [
+          `#${e.seq}`,
+          e.author ? `@${e.author}` : '',
+          e.count > 1 ? `(${e.count} msgs)` : '',
+          e.bodyPreview,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const canJump = e.seq > 0;
+        const attrs = canJump
+          ? ` data-board-jump-seq="${esc(e.seq)}" tabindex="0" role="button"`
+          : '';
+        return `<g class="bo-msg-pill is-${esc(e.tone)}"${attrs}>
+          <title>${esc(titleText)}</title>
+          <rect class="bo-msg-pill-bg" x="${px.toFixed(1)}" y="${py.toFixed(1)}" width="${e.pillW}" height="${e.pillH}" rx="${(e.pillH / 2).toFixed(1)}"/>
+          <text class="bo-msg-pill-text" x="${e.pillX.toFixed(1)}" y="${(e.pillY + 3.6).toFixed(1)}" text-anchor="middle" clip-path="url(#${clipId})">${esc(e.tag)}</text>
+        </g>`;
+      })
+      .join('');
+
+    const hub = layout.centerHub;
+    const hubClipId = safeSvgClipId('bo-clip-', `hub-${hub.boardId}`);
+    const hubPillH = 20;
+    clipDefs.push(
+      `<clipPath id="${hubClipId}"><rect x="${(hub.cx - hub.pillW / 2 + 6).toFixed(1)}" y="${hub.pillY.toFixed(1)}" width="${Math.max(20, hub.pillW - 12)}" height="${hubPillH}" rx="${hubPillH / 2}"/></clipPath>`,
+    );
+    const hubWhaleName = hub.memberName || 'dsh-supervisor';
+    const hubWhaleKind = hub.memberName
+      ? hub.whaleKind || 'supervisor-dispatch'
+      : 'supervisor-dispatch';
+    const hubWhale = renderPixelWhaleSvg(hubWhaleName, hubWhaleKind, hub.status || 'running', {
+      innerOnly: true,
+    });
+    const hubSvg = `<g class="bo-hub" data-board-open="${esc(hub.boardId)}" tabindex="0" role="button" aria-label="Open board ${esc(hub.boardId)}">
+      <title>${esc(`#${hub.boardId}${hub.memberName ? ` · Hub: @${hub.memberName}` : ''} — Click to open Board feed`)}</title>
+      <circle class="bo-hub-pulse" cx="${hub.cx}" cy="${hub.cy}" r="${hub.r + 9}"/>
+      <circle class="bo-hub-ring" cx="${hub.cx}" cy="${hub.cy}" r="${hub.r}"/>
+      <g class="bo-whale" transform="translate(${(hub.cx - 22).toFixed(1)},${(hub.cy - 18).toFixed(1)}) scale(2.0)" shape-rendering="crispEdges">${hubWhale}</g>
+      <rect class="bo-hub-pill-bg" x="${(hub.cx - hub.pillW / 2).toFixed(1)}" y="${hub.pillY.toFixed(1)}" width="${hub.pillW}" height="${hubPillH}" rx="${hubPillH / 2}"/>
+      <text class="bo-hub-pill-text" x="${hub.cx}" y="${(hub.pillY + 13.6).toFixed(1)}" text-anchor="middle" clip-path="url(#${hubClipId})">${esc(hub.pillLabel)}</text>
+    </g>`;
+
+    const membersHtml = layout.outerMembers
+      .map((m, idx) => {
+        const clipId = safeSvgClipId('bo-clip-', `mem-${idx}-${m.name}`);
+        const pillH = 19;
+        const pillX = m.cx - m.pillW / 2;
+        clipDefs.push(
+          `<clipPath id="${clipId}"><rect x="${(pillX + 5).toFixed(1)}" y="${m.pillY.toFixed(1)}" width="${Math.max(16, m.pillW - 10)}" height="${pillH}" rx="${pillH / 2}"/></clipPath>`,
+        );
+        if (m.isOverflow) {
+          return `<g class="bo-member is-overflow" transform="translate(0,0)">
+            <title>${esc((m.overflowNames || []).map((x) => `@${x}`).join(', '))}</title>
+            <circle class="bo-member-disc" cx="${m.cx}" cy="${m.cy}" r="${m.r}"/>
+            <text class="bo-overflow-count" x="${m.cx}" y="${m.cy + 4}" text-anchor="middle">+${esc(m.overflowCount)}</text>
+            <rect class="bo-member-pill-bg" x="${pillX.toFixed(1)}" y="${m.pillY.toFixed(1)}" width="${m.pillW}" height="${pillH}" rx="${pillH / 2}"/>
+            <text class="bo-member-pill-text" x="${m.cx}" y="${(m.pillY + 13).toFixed(1)}" text-anchor="middle" clip-path="url(#${clipId})">${esc(m.pillLabel)}</text>
+          </g>`;
+        }
+        const resolved = DshWhaleLogic.resolveBoardAuthorRole(
+          m.name,
+          m.whaleKind || m.kind,
+          rawMembers,
+          state.members,
+          state.runs,
+        );
+        const pal = whalePalette(m.name, resolved.whaleKind, m.mappedStatus);
+        const scale = (m.r / 32) * 1.45;
+        const tx = m.cx - 11 * scale;
+        const ty = m.cy - 9 * scale;
+        const whale = renderPixelWhaleSvg(m.name, resolved.whaleKind, m.mappedStatus, {
+          innerOnly: true,
         });
+        const isActive = false;
+        const statusText = m.status ? String(m.status).replace(/_/g, ' ') : '';
+        return `<g class="bo-member${isActive ? ' is-active' : ''}" data-board-author="${esc(m.name)}" tabindex="0" role="button" style="--member-accent:${esc(pal.accent)}">
+          <title>${esc(statusText ? `@${m.name} · ${statusText}` : `@${m.name}`)}</title>
+          <circle class="bo-member-disc" cx="${m.cx}" cy="${m.cy}" r="${m.r}"/>
+          <g class="bo-whale" transform="translate(${tx.toFixed(1)},${ty.toFixed(1)}) scale(${scale.toFixed(2)})" shape-rendering="crispEdges">${whale}</g>
+          <rect class="bo-member-pill-bg" x="${pillX.toFixed(1)}" y="${m.pillY.toFixed(1)}" width="${m.pillW}" height="${pillH}" rx="${pillH / 2}"/>
+          <text class="bo-member-pill-text" x="${m.cx}" y="${(m.pillY + 13).toFixed(1)}" text-anchor="middle" clip-path="url(#${clipId})">${esc(m.pillLabel)}</text>
+        </g>`;
       })
       .join('');
 
     const svg = `
-      <svg class="graph-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Board communication flow">
+      <svg class="board-orbit-svg graph-canvas-svg" viewBox="${esc(vbStr)}" role="img" aria-label="Board communication flow">
         <defs>
-          <marker id="board-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path class="graph-arrow-head" d="M0 0L10 5L0 10Z"/>
-          </marker>
-          <marker id="board-arrow-help" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path class="graph-arrow-head is-help" d="M0 0L10 5L0 10Z"/>
-          </marker>
+          <filter id="bo-dot-glow" x="-80%" y="-80%" width="260%" height="260%">
+            <feGaussianBlur stdDeviation="2.5" result="blur"/>
+            <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+          ${clipDefs.join('')}
         </defs>
-        ${edgesHtml.join('')}
-        ${nodeHtml}
+        <circle class="bo-orbit-ring" cx="${layout.cx}" cy="${layout.cy}" r="${layout.orbitR}"/>
+        <g class="bo-spokes">${spokesHtml}</g>
+        <g class="bo-arcs">${arcsHtml}</g>
+        ${hubSvg}
+        <g class="bo-members">${membersHtml}</g>
+        <g class="bo-pills">${pillsHtml}</g>
       </svg>
     `;
     return `
-      <div class="graph-wrap">${svg}</div>
-      <div class="graph-legend">
-        <span>Click a member to filter the Board</span>
-        <span><svg width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><path class="graph-edge" d="M1 4h24" fill="none"/></svg>Mention</span>
-        <span><svg width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><path class="graph-edge is-help" d="M1 4h24" fill="none"/></svg>Help request</span>
-        <span>Thicker line = more messages</span>
+      <div class="board-orbit-stage graph-canvas-stage" data-graph-kind="board" data-base-vb="0 0 ${layout.width} ${layout.height}">${svg}${renderSonarZoomBarHtml(state.boardGraphZoom)}</div>
+      <div class="graph-legend board-orbit-legend">
+        <span>Click member to filter · Click pill to jump</span>
+        <span><svg width="26" height="8" viewBox="0 0 26 8" aria-hidden="true"><path class="bo-arc is-info" d="M1 4h24" fill="none"/><circle class="bo-legend-dot is-info" cx="19" cy="4" r="2.2"/></svg>Mention</span>
+        <span><svg width="26" height="8" viewBox="0 0 26 8" aria-hidden="true"><path class="bo-arc is-help" d="M1 4h24" fill="none"/><circle class="bo-legend-dot is-help" cx="19" cy="4" r="2.2"/></svg>[need-help]</span>
+        <span><svg width="26" height="8" viewBox="0 0 26 8" aria-hidden="true"><path class="bo-arc is-done" d="M1 4h24" fill="none"/><circle class="bo-legend-dot is-done" cx="19" cy="4" r="2.2"/></svg>Done / Verified</span>
       </div>
     `;
   }
@@ -6614,6 +7724,17 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const summaryText = `${totalRuns} run${totalRuns === 1 ? '' : 's'} · ${podCount} pod${podCount === 1 ? '' : 's'}${
       activeCount > 0 ? ` · ${activeCount} active` : ''
     }`;
+    const selectedBoardId =
+      state.graphBoardId || state.selectedBoardId || (state.boards[0] ? state.boards[0].boardId : '');
+    const boardSelectHtml =
+      isBoard && state.boards.length > 1
+        ? `<select class="select-inline graph-board-select" data-graph-board-select aria-label="Select shared board">${state.boards
+            .map(
+              (b) =>
+                `<option value="${esc(b.boardId)}"${b.boardId === selectedBoardId ? ' selected' : ''}>#${esc(b.boardId)} (${b.messageCount || 0})</option>`,
+            )
+            .join('')}</select>`
+        : '';
     controls.innerHTML = `
       <div class="graph-summary">${esc(summaryText)}</div>
       <div class="graph-controls-right">
@@ -6622,6 +7743,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           <button type="button" class="seg-btn${view === 'lineage' ? ' active' : ''}" data-gview="lineage" role="tab" aria-selected="${view === 'lineage' ? 'true' : 'false'}">Lineage</button>
           <button type="button" class="seg-btn${view === 'board' ? ' active' : ''}" data-gview="board" role="tab" aria-selected="${view === 'board' ? 'true' : 'false'}"${hasBoard ? '' : ' disabled title="No shared boards in scope"'}>Board</button>
         </div>
+        ${boardSelectHtml}
         ${
           !isBoard
             ? `<div class="seg-group seg-group-sm" role="group" aria-label="Graph history scope">
@@ -6634,6 +7756,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       </div>
     `;
     if (view === 'sonar') {
+      lineageLastLayout = null;
       panel.innerHTML = renderSonarGraph(sonarLayout);
       return;
     }
@@ -6646,11 +7769,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (!hasBoard) {
       sonarLastLayout = null;
       sonarLastBaseVb = null;
+      lineageLastLayout = null;
       panel.innerHTML = `<div class="feed-empty"><div class="feed-empty-title">No shared boards</div><div>Pass <code>boardId</code> when dispatching to enable Board Flow.</div></div>`;
       return;
     }
     sonarLastLayout = null;
     sonarLastBaseVb = null;
+    lineageLastLayout = null;
     panel.innerHTML = renderBoardFlowGraph();
   }
 
@@ -7242,6 +8367,65 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     return true;
   }
 
+  function activeGraphBoardId() {
+    return (
+      state.graphBoardId ||
+      state.selectedBoardId ||
+      state.boardData?.boardId ||
+      state.boards[0]?.boardId ||
+      ''
+    );
+  }
+
+  function enterBoardFromGraph({ boardId, author = '', jumpSeq = 0 } = {}) {
+    const res = DshBoardTreeLogic.enterBoardFromGraphState(state, { boardId, author });
+    state.selectedBoardId = res.selectedBoardId;
+    state.boardAuthor = res.boardAuthor;
+    state.boardChannel = res.boardChannel;
+    state.boardSearch = res.boardSearch;
+    state.boardFromGraph = res.boardFromGraph;
+    state.boardTabSaved = res.boardTabSaved;
+    const expectedKey = state.selectedBoardId ? `${state.selectedBoardId}\0` : '';
+    const needsFetch = res.needsReload || state.boardDataKey !== expectedKey || !state.boardData;
+    if (res.needsReload || (state.boardDataKey && state.boardDataKey !== expectedKey)) {
+      state.boardEtag = '';
+      state.boardData = null;
+      state.boardDataKey = '';
+      state.boardLastSeq = 0;
+    }
+    if (state.activeTab === 'models') state.modelsProviderOrder = [];
+    state.activeTab = 'board';
+    state.tabChosen = true;
+    renderHeaderAndTabs();
+    renderBoardTab();
+    if (Number.isFinite(jumpSeq) && jumpSeq > 0) jumpToBoardSeq(jumpSeq);
+    if (needsFetch) void poll(true);
+  }
+
+  function restoreBoardTabFromGraph() {
+    const res = DshBoardTreeLogic.restoreBoardTabState(state);
+    if (!res.changed) return false;
+    state.selectedBoardId = res.selectedBoardId;
+    state.boardAuthor = res.boardAuthor;
+    state.boardChannel = res.boardChannel;
+    state.boardSearch = res.boardSearch;
+    state.boardFromGraph = false;
+    state.boardTabSaved = null;
+    if (state.scope === 'session' && !state.selectedBoardId && state.boards.length > 0) {
+      state.selectedBoardId = state.boards[0].boardId;
+    }
+    const expectedKey = state.selectedBoardId
+      ? `${state.selectedBoardId}\0${state.boardChannel || ''}`
+      : '';
+    if (res.needsReload || (state.boardDataKey && state.boardDataKey !== expectedKey)) {
+      state.boardEtag = '';
+      state.boardData = null;
+      state.boardDataKey = '';
+      state.boardLastSeq = 0;
+    }
+    return true;
+  }
+
   function jumpToBoardSeq(seq) {
     const num = Number(seq);
     if (!Number.isFinite(num)) return;
@@ -7252,6 +8436,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (state.boardChannel) {
       state.boardChannel = '';
       state.boardEtag = '';
+      state.boardDataKey = '';
       state.boardLastSeq = 0;
       renderBoardTab();
       void poll(true);
@@ -7383,6 +8568,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       state.selectedBoardId = activeSummary.boardId;
       state.boardEtag = '';
       state.boardData = null;
+      state.boardDataKey = '';
       state.boardLastSeq = 0;
     }
 
@@ -8635,6 +9821,10 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const convNow = currentConv();
     if (convNow !== state.conversationId) {
       state.conversationId = convNow;
+      state.graphBoardId = '';
+      state.boardFromGraph = false;
+      state.boardTabSaved = null;
+      state.boardDataKey = '';
       state.runsEtag = '';
       state.selectMode = false;
       state.selectedTaskIds.clear();
@@ -8736,21 +9926,32 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
           if (state.boards.length === 0) {
             state.selectedBoardId = '';
+            state.graphBoardId = '';
+            state.boardFromGraph = false;
+            state.boardTabSaved = null;
             state.boardData = null;
+            state.boardDataKey = '';
             state.boardEtag = '';
             state.boardLastSeq = 0;
-          } else if (state.selectedBoardId && !state.boards.some((b) => b.boardId === state.selectedBoardId)) {
-            state.selectedBoardId = state.scope === 'session' ? state.boards[0].boardId : '';
-            state.boardChannel = '';
-            state.boardEtag = '';
-            state.boardData = null;
-            state.boardLastSeq = 0;
-          } else if (!state.selectedBoardId && state.scope === 'session') {
-            state.selectedBoardId = state.boards[0].boardId;
-            state.boardChannel = '';
-            state.boardEtag = '';
-            state.boardData = null;
-            state.boardLastSeq = 0;
+          } else {
+            if (state.graphBoardId && !state.boards.some((b) => b.boardId === state.graphBoardId)) {
+              state.graphBoardId = '';
+            }
+            if (state.selectedBoardId && !state.boards.some((b) => b.boardId === state.selectedBoardId)) {
+              state.selectedBoardId = state.scope === 'session' ? state.boards[0].boardId : '';
+              state.boardChannel = '';
+              state.boardEtag = '';
+              state.boardData = null;
+              state.boardDataKey = '';
+              state.boardLastSeq = 0;
+            } else if (!state.selectedBoardId && state.scope === 'session' && !state.boardFromGraph) {
+              state.selectedBoardId = state.boards[0].boardId;
+              state.boardChannel = '';
+              state.boardEtag = '';
+              state.boardData = null;
+              state.boardDataKey = '';
+              state.boardLastSeq = 0;
+            }
           }
 
           const validIds = new Set(state.runs.map((r) => r.taskId));
@@ -8788,15 +9989,14 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           state.lastSessionLocked = state.sessionLocked;
         }
 
-        const targetBoardId =
-          state.selectedBoardId ||
-          (state.activeTab === 'graph' && state.graphView === 'board' ? state.boards[0]?.boardId || '' : '');
-        const wantBoardData =
-          state.activeTab === 'board' || (state.activeTab === 'graph' && state.graphView === 'board');
-        if (wantBoardData && targetBoardId) {
+        const pollTarget = DshBoardTreeLogic.resolveBoardPollTarget(state);
+        if (pollTarget.wantBoardData && pollTarget.targetBoardId) {
+          if (pollTarget.cacheKey !== state.boardDataKey) {
+            state.boardEtag = '';
+          }
           const bqs = new URLSearchParams({
-            boardId: targetBoardId,
-            ...(state.selectedBoardId && state.boardChannel ? { channel: state.boardChannel } : {}),
+            boardId: pollTarget.targetBoardId,
+            ...(pollTarget.channel ? { channel: pollTarget.channel } : {}),
             ...(state.boardEtag && !force ? { etag: state.boardEtag } : {}),
             ...(waitMs > 0 ? { waitMs: String(waitMs) } : {}),
           });
@@ -8805,6 +10005,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           if (!bRes.unchanged) {
             state.boardEtag = bRes.etag || '';
             state.boardData = bRes;
+            state.boardDataKey = pollTarget.cacheKey;
             renderBoardTab();
             if (state.activeTab === 'graph') renderGraphTab();
           }
@@ -8851,12 +10052,16 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       void flushSessionModelSave();
       state.modelsProviderOrder = [];
     }
+    const restored = restoreBoardTabFromGraph();
     state.activeTab = btn.dataset.tab;
     state.tabChosen = true;
     renderHeaderAndTabs();
     if (state.activeTab === 'overview') renderOverviewTab();
     if (state.activeTab === 'graph') renderGraphTab();
-    if (state.activeTab === 'board') void poll(true);
+    if (state.activeTab === 'board') {
+      if (restored) renderBoardTab();
+      void poll(true);
+    }
     if (state.activeTab === 'graph' && state.graphView === 'board') void poll(true);
     if (state.activeTab === 'models') void loadModels(false);
   });
@@ -8877,12 +10082,16 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       void flushSessionModelSave();
       state.modelsProviderOrder = [];
     }
+    const restored = restoreBoardTabFromGraph();
     state.activeTab = tabs[next].dataset.tab;
     state.tabChosen = true;
     renderHeaderAndTabs();
     if (state.activeTab === 'overview') renderOverviewTab();
     if (state.activeTab === 'graph') renderGraphTab();
-    if (state.activeTab === 'board') void poll(true);
+    if (state.activeTab === 'board') {
+      if (restored) renderBoardTab();
+      void poll(true);
+    }
     if (state.activeTab === 'graph' && state.graphView === 'board') void poll(true);
     if (state.activeTab === 'models') void loadModels(false);
   });
@@ -9076,6 +10285,22 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (view === 'board' && state.boards.length > 0) void poll(true);
   });
 
+  $('graph-controls')?.addEventListener('change', (e) => {
+    const sel = e.target.closest?.('[data-graph-board-select]');
+    if (!sel) return;
+    state.graphBoardId = sel.value || '';
+    state.boardEtag = '';
+    state.boardData = null;
+    state.boardDataKey = '';
+    state.boardLastSeq = 0;
+    state.pendingBoardJump = 0;
+    state.boardGraphZoom = 1;
+    state.boardGraphPanX = 0;
+    state.boardGraphPanY = 0;
+    renderGraphTab();
+    void poll(true);
+  });
+
   $('graph-panel')?.addEventListener('click', (e) => {
     if (sonarSuppressClick) {
       sonarSuppressClick = false;
@@ -9093,11 +10318,14 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     }
     const zoomBtn = e.target.closest?.('[data-sonar-zoom]');
     if (zoomBtn) {
+      const stage = zoomBtn.closest?.('.graph-canvas-stage') || getGraphStageEl();
+      const kind = stage?.dataset?.graphKind || state.graphView || 'sonar';
+      const vp = getGraphViewport(kind);
       const action = zoomBtn.dataset.sonarZoom;
-      if (action === 'in') setSonarZoom(state.sonarZoom * 1.12);
-      else if (action === 'out') setSonarZoom(state.sonarZoom / 1.12);
-      else if (action === 'reset') applySonarViewState(1, state.sonarPanX, state.sonarPanY);
-      else if (action === 'fit') applySonarViewState(1, 0, 0);
+      if (action === 'in') setGraphZoom(vp.zoom * 1.12, { stage });
+      else if (action === 'out') setGraphZoom(vp.zoom / 1.12, { stage });
+      else if (action === 'reset') applyGraphViewState(1, vp.panX, vp.panY, stage);
+      else if (action === 'fit') applyGraphViewState(1, 0, 0, stage);
       return;
     }
     const expandBtn = e.target.closest?.('[data-sonar-expand-archive]');
@@ -9125,17 +10353,24 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       if (podId) selectSonarPodInPlace(podId);
       return;
     }
+    const jumpPill = e.target.closest?.('[data-board-jump-seq]');
+    if (jumpPill) {
+      const seq = Number(jumpPill.dataset.boardJumpSeq);
+      enterBoardFromGraph({ boardId: activeGraphBoardId(), author: '', jumpSeq: seq });
+      return;
+    }
+    const openBoardEl = e.target.closest?.('[data-board-open]');
+    if (openBoardEl) {
+      const bid = openBoardEl.dataset.boardOpen || activeGraphBoardId();
+      enterBoardFromGraph({ boardId: bid, author: '' });
+      return;
+    }
     const authorNode = e.target.closest('[data-board-author]');
     if (authorNode) {
-      if (!state.selectedBoardId && state.boards.length > 0) {
-        state.selectedBoardId = state.boardData?.boardId || state.boards[0].boardId;
-      }
-      state.boardAuthor = authorNode.dataset.boardAuthor || '';
-      if (state.activeTab === 'models') state.modelsProviderOrder = [];
-      state.activeTab = 'board';
-      state.tabChosen = true;
-      renderHeaderAndTabs();
-      renderBoardTab();
+      enterBoardFromGraph({
+        boardId: activeGraphBoardId(),
+        author: authorNode.dataset.boardAuthor || '',
+      });
       return;
     }
     const node = e.target.closest('[data-task-id]');
@@ -9149,10 +10384,14 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       const tab = tabJump.dataset.openTab;
       if (['overview', 'runs', 'members', 'graph', 'models', 'tasks', 'board'].includes(tab)) {
         if (state.activeTab === 'models' && tab !== 'models') state.modelsProviderOrder = [];
+        const restored = restoreBoardTabFromGraph();
         state.activeTab = tab;
         state.tabChosen = true;
         renderHeaderAndTabs();
-        if (tab === 'board') void poll(true);
+        if (tab === 'board') {
+          if (restored) renderBoardTab();
+          void poll(true);
+        }
         if (tab === 'models') void loadModels(false);
       }
     }
@@ -9160,7 +10399,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
 
   $('graph-panel')?.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
-    const node = e.target.closest('[data-board-author], [data-task-id], [data-open-tab], [data-pod-id], [data-boss-hub]');
+    const node = e.target.closest('[data-board-author], [data-board-jump-seq], [data-board-open], [data-task-id], [data-open-tab], [data-pod-id], [data-boss-hub]');
     if (!node) return;
     e.preventDefault();
     node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -9169,19 +10408,21 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   $('graph-panel')?.addEventListener(
     'wheel',
     (e) => {
-      const stage = e.target.closest?.('.sonar-stage');
+      const stage = e.target.closest?.('.graph-canvas-stage');
       if (!stage) return;
-      const svg = stage.querySelector('.sonar-svg');
+      const svg = stage.querySelector('.graph-canvas-svg');
       if (!svg) return;
-      const base = getSonarBaseVb();
+      const base = getGraphBaseVb(stage);
       if (!base) return;
+      const kind = stage.dataset.graphKind || state.graphView || 'sonar';
+      const vp = getGraphViewport(kind);
       e.preventDefault();
       const rect = svg.getBoundingClientRect();
       const fx = Math.max(0, Math.min(1, (e.clientX - rect.left) / (rect.width || 1)));
       const fy = Math.max(0, Math.min(1, (e.clientY - rect.top) / (rect.height || 1)));
       const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-      const nextZoom = DshSonarLogic.clampSonarZoom(state.sonarZoom * factor);
-      setSonarZoom(nextZoom, { fx, fy, base });
+      const nextZoom = DshSonarLogic.clampSonarZoom(vp.zoom * factor);
+      setGraphZoom(nextZoom, { fx, fy, base, stage });
     },
     { passive: false },
   );
@@ -9189,7 +10430,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   $('graph-panel')?.addEventListener('mousedown', (e) => {
     if (
       e.button === 1 &&
-      e.target.closest?.('.sonar-stage') &&
+      e.target.closest?.('.graph-canvas-stage') &&
       !e.target.closest?.('.sonar-zoom-bar, .sonar-wave-hint')
     ) {
       e.preventDefault();
@@ -9199,19 +10440,23 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   $('graph-panel')?.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
     if (e.button === 1) e.preventDefault();
-    const stage = e.target.closest?.('.sonar-stage');
+    const stage = e.target.closest?.('.graph-canvas-stage');
     if (!stage) return;
     if (e.target.closest?.('.sonar-zoom-bar, .sonar-wave-hint')) return;
-    const svg = stage.querySelector('.sonar-svg');
-    const base = getSonarBaseVb();
+    const svg = stage.querySelector('.graph-canvas-svg');
+    const base = getGraphBaseVb(stage);
     if (!svg || !base) return;
-    const zoom = DshSonarLogic.clampSonarZoom(state.sonarZoom);
+    const kind = stage.dataset.graphKind || state.graphView || 'sonar';
+    const vp = getGraphViewport(kind);
+    const bounds = getGraphPanBounds(kind, base);
+    const zoom = DshSonarLogic.clampSonarZoom(vp.zoom);
     sonarDragState = {
       pointerId: e.pointerId,
+      view: kind,
       startX: e.clientX,
       startY: e.clientY,
-      startPanX: clampSonarPan(state.sonarPanX),
-      startPanY: clampSonarPan(state.sonarPanY),
+      startPanX: DshSonarLogic.clampSonarPan(vp.panX, bounds.x),
+      startPanY: DshSonarLogic.clampSonarPan(vp.panY, bounds.y),
       moved: false,
       canPan: true,
       stage,
@@ -9222,7 +10467,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   });
 
   $('graph-panel')?.addEventListener('auxclick', (e) => {
-    if (e.button === 1 && e.target.closest?.('.sonar-stage')) {
+    if (e.button === 1 && e.target.closest?.('.graph-canvas-stage')) {
       e.preventDefault();
     }
   });
@@ -9247,9 +10492,14 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const rect = drag.svg.getBoundingClientRect();
     const worldPerPxX = vbWidth / (rect.width || 1);
     const worldPerPxY = vbHeight / (rect.height || 1);
-    state.sonarPanX = clampSonarPan(drag.startPanX - dx * worldPerPxX);
-    state.sonarPanY = clampSonarPan(drag.startPanY - dy * worldPerPxY);
-    updateSonarViewBoxDom();
+    setGraphViewportFields(
+      drag.view,
+      drag.zoom,
+      drag.startPanX - dx * worldPerPxX,
+      drag.startPanY - dy * worldPerPxY,
+      drag.base,
+    );
+    updateGraphViewBoxDom(drag.stage);
   });
 
   const endSonarDrag = (e) => {
@@ -9276,52 +10526,39 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   window.addEventListener('pointercancel', endSonarDrag);
 
   $('graph-panel')?.addEventListener('dblclick', (e) => {
-    const stage = e.target.closest?.('.sonar-stage');
+    const stage = e.target.closest?.('.graph-canvas-stage');
     if (!stage) return;
     if (e.target.closest?.('.sonar-zoom-bar')) return;
+    const kind = stage.dataset.graphKind || state.graphView || 'sonar';
     if (e.target.closest?.('[data-boss-hub]')) {
-      state.sonarZoom = 1;
-      state.sonarPanX = 0;
-      state.sonarPanY = 0;
-      const nextLod = DshSonarLogic.getSonarLod(1);
-      if (nextLod !== state.sonarLod) {
-        state.sonarLod = nextLod;
+      applyGraphViewState(1, 0, 0, stage);
+      return;
+    }
+    if (kind === 'sonar') {
+      const podEl = e.target.closest?.('[data-pod-id]');
+      if (podEl) {
+        const podId = podEl.dataset.podId || '';
+        const node =
+          podId && sonarLastLayout && Array.isArray(sonarLastLayout.nodes)
+            ? sonarLastLayout.nodes.find((n) => n.id === podId) || null
+            : null;
+        if (!node) return;
+        state.sonarSelectedPodId = podId;
+        state.sonarZoom = 1.75;
+        state.sonarPanX = clampSonarPan(node.x);
+        state.sonarPanY = clampSonarPan(node.y);
+        state.sonarLod = DshSonarLogic.getSonarLod(1.75);
         renderGraphTab();
-      } else {
-        updateSonarViewBoxDom();
+        return;
       }
-      return;
     }
-    const podEl = e.target.closest?.('[data-pod-id]');
-    if (podEl) {
-      const podId = podEl.dataset.podId || '';
-      const node =
-        podId && sonarLastLayout && Array.isArray(sonarLastLayout.nodes)
-          ? sonarLastLayout.nodes.find((n) => n.id === podId) || null
-          : null;
-      if (!node) return;
-      state.sonarSelectedPodId = podId;
-      state.sonarZoom = 1.75;
-      state.sonarPanX = clampSonarPan(node.x);
-      state.sonarPanY = clampSonarPan(node.y);
-      state.sonarLod = DshSonarLogic.getSonarLod(1.75);
-      renderGraphTab();
-      return;
-    }
-    state.sonarZoom = 1;
-    state.sonarPanX = 0;
-    state.sonarPanY = 0;
-    const nextLod = DshSonarLogic.getSonarLod(1);
-    if (nextLod !== state.sonarLod) {
-      state.sonarLod = nextLod;
-      renderGraphTab();
-    } else {
-      updateSonarViewBoxDom();
-    }
+    applyGraphViewState(1, 0, 0, stage);
   });
 
   $('board-toolbar')?.addEventListener('input', (e) => {
     if (e.target?.id === 'b-search') {
+      state.boardFromGraph = false;
+      state.boardTabSaved = null;
       state.boardSearch = e.target.value;
       renderBoardTab();
     } else if (e.target?.id === 'b-dir-search') {
@@ -9332,20 +10569,28 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   $('board-toolbar')?.addEventListener('change', (e) => {
     const id = e.target?.id;
     if (id === 'b-author') {
+      state.boardFromGraph = false;
+      state.boardTabSaved = null;
       state.boardAuthor = e.target.value;
       renderBoardTab();
     } else if (id === 'b-channel') {
+      state.boardFromGraph = false;
+      state.boardTabSaved = null;
       state.boardChannel = e.target.value;
       state.boardEtag = '';
+      state.boardDataKey = '';
       state.boardLastSeq = 0;
       void poll(true);
     } else if (id === 'b-select') {
+      state.boardFromGraph = false;
+      state.boardTabSaved = null;
       state.selectedBoardId = e.target.value;
       state.boardChannel = '';
       state.boardAuthor = '';
       state.boardSearch = '';
       state.boardEtag = '';
       state.boardData = null;
+      state.boardDataKey = '';
       state.boardLastSeq = 0;
       state.pendingBoardJump = 0;
       void poll(true);
@@ -9353,12 +10598,15 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   });
   $('board-toolbar')?.addEventListener('click', (e) => {
     if (e.target.closest('[data-back-board-list]')) {
+      state.boardFromGraph = false;
+      state.boardTabSaved = null;
       state.selectedBoardId = '';
       state.boardChannel = '';
       state.boardAuthor = '';
       state.boardSearch = '';
       state.boardEtag = '';
       state.boardData = null;
+      state.boardDataKey = '';
       state.boardLastSeq = 0;
       state.pendingBoardJump = 0;
       renderBoardTab();
@@ -9395,12 +10643,15 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (openBoard) {
       const bid = openBoard.dataset.openBoard;
       if (bid) {
+        state.boardFromGraph = false;
+        state.boardTabSaved = null;
         state.selectedBoardId = bid;
         state.boardChannel = '';
         state.boardAuthor = '';
         state.boardSearch = '';
         state.boardEtag = '';
         state.boardData = null;
+        state.boardDataKey = '';
         state.boardLastSeq = 0;
         state.pendingBoardJump = 0;
         renderBoardTab();
@@ -9431,11 +10682,14 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       return;
     }
     if (e.target.closest('#clear-board-filters-btn')) {
+      state.boardFromGraph = false;
+      state.boardTabSaved = null;
       state.boardSearch = '';
       state.boardAuthor = '';
       if (state.boardChannel) {
         state.boardChannel = '';
         state.boardEtag = '';
+        state.boardDataKey = '';
         state.boardLastSeq = 0;
         renderBoardTab();
         void poll(true);

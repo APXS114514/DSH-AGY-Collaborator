@@ -153,6 +153,10 @@ describe('@agy-dsh-collab/plugin', () => {
     expect(scJs).toContain('sonar-sweep');
     expect(scJs).toContain('sonar-crosshair');
     expect(scJs).toContain('sonar-wave-hint');
+    expect(scJs).toContain('computeLineageSwimlaneLayout');
+    expect(scJs).toContain('computeBoardOrbitLayout');
+    expect(scJs).toContain('graph-canvas-stage');
+    expect(scJs).toContain('prefersReducedMotion');
 
     const scCss = fs.readFileSync(path.join(sidecarDir, 'styles.css'), 'utf8');
     expect(scCss).toContain('@media (max-width: 420px)');
@@ -168,6 +172,8 @@ describe('@agy-dsh-collab/plugin', () => {
     expect(scCss).toContain('sonar-sweep');
     expect(scCss).toContain('sonar-crosshair');
     expect(scCss).toContain('sonar-wave-hint');
+    expect(scCss).toContain('.lineage-stage');
+    expect(scCss).toContain('.board-orbit-stage');
     expect(scCss).toContain('prefers-reduced-motion');
 
     const scMain = fs.readFileSync(path.join(sidecarDir, 'main.mjs'), 'utf8');

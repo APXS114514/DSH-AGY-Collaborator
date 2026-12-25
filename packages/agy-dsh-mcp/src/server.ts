@@ -378,7 +378,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
   const changeBus = getCollabChangeBus(options.collabHome);
 
   const server = new Server(
-    { name: 'agy-dsh-collab', version: '2.9.4' },
+    { name: 'agy-dsh-collab', version: '2.9.5' },
     { capabilities: { tools: {}, resources: {} } },
   );
 

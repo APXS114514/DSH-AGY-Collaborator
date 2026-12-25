@@ -22,7 +22,19 @@ function loadSonarLogic(): SonarLogic {
   return logic;
 }
 
+function loadBoardTreeLogic(): SonarLogic {
+  const source = fs.readFileSync(appJsPath, 'utf8');
+  const sandbox: Record<string, unknown> = {};
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox, { filename: 'app.js' });
+  const logic = (sandbox.globalThis as { __DSH_BOARD_TREE_LOGIC__?: SonarLogic }).__DSH_BOARD_TREE_LOGIC__;
+  if (!logic) throw new Error('DshBoardTreeLogic was not exported to globalThis.__DSH_BOARD_TREE_LOGIC__');
+  return logic;
+}
+
 const logic = loadSonarLogic();
+const boardTreeLogic = loadBoardTreeLogic();
 
 function makeRun(overrides: Record<string, unknown> = {}) {
   return {
@@ -575,10 +587,442 @@ describe('DshSonarLogic (pure module)', () => {
     }
   });
 
-  it('renderBoardFlowGraph delegates layout and clipped node rendering to shared helpers', () => {
+  it('renderBoardFlowGraph and renderLineageGraph delegate layout and clipped rendering to shared helpers', () => {
     const source = fs.readFileSync(appJsPath, 'utf8');
-    expect(source).toContain('DshSonarLogic.computeBoardFlowLayout(');
-    expect(source).toContain('svgNodeHtml({');
+    expect(source).toContain('DshSonarLogic.computeLineageSwimlaneLayout(');
+    expect(source).toContain('ln-clip-');
+    expect(source).toContain('DshSonarLogic.computeBoardOrbitLayout(');
+    expect(source).toContain('bo-clip-');
     expect(source).not.toContain('truncateSvgText(`@${name}`, 18)');
+  });
+
+  it('computeLineageSwimlaneLayout lays out Boss centering, 1/2/3+ card rows, inner links, badges, subagents, and placeholders', () => {
+    const pods = [
+      makePod('checkout', {
+        title: 'Checkout Core',
+        kind: 'plan',
+        runs: [
+          makeRun({
+            taskId: 't-eng',
+            memberName: 'eng-api',
+            status: 'RUNNING',
+            createdAt: '2026-04-01T10:00:00Z',
+            updatedAt: '2026-04-01T10:02:00Z',
+            worktree: { branch: 'agy-dsh/eng-api-a1c2' },
+          }),
+          makeRun({
+            taskId: 't-ui',
+            memberName: 'design-ui',
+            status: 'COMPLETED',
+            createdAt: '2026-04-01T10:01:00Z',
+            updatedAt: '2026-04-01T10:03:00Z',
+          }),
+        ],
+        done: 1,
+        total: 2,
+      }),
+      makePod('cart', {
+        title: 'Cart Sync',
+        kind: 'plan',
+        runs: [
+          makeRun({
+            taskId: 't-cart',
+            memberName: 'worker-cart',
+            status: 'RUNNING',
+            createdAt: '2026-04-01T10:00:00Z',
+          }),
+        ],
+        done: 0,
+        total: 1,
+      }),
+      makePod('qa', {
+        title: 'QA & Security',
+        kind: 'plan',
+        runs: [
+          makeRun({
+            taskId: 't-qa',
+            memberName: 'qa-tests',
+            status: 'COMPLETED',
+            createdAt: '2026-04-01T10:00:00Z',
+            members: [
+              { id: 's1', name: 'sub-checker', kind: 'subagent', status: 'COMPLETED', model: 'deepseek-flash' },
+            ],
+          }),
+          makeRun({
+            taskId: 't-sec',
+            memberName: 'security-audit',
+            status: 'COMPLETED',
+            createdAt: '2026-04-01T10:02:00Z',
+          }),
+        ],
+        done: 2,
+        total: 2,
+      }),
+      makePod('planned-empty', {
+        title: 'Future Docs',
+        kind: 'plan',
+        runs: [],
+        done: 0,
+        total: 2,
+      }),
+    ];
+
+    const plan = {
+      threads: [
+        { id: 'checkout', title: 'Checkout Core', tasks: ['eng-api', 'design-ui'] },
+        { id: 'cart', title: 'Cart Sync', tasks: ['worker-cart'] },
+        { id: 'qa', title: 'QA & Security', tasks: ['qa-tests', 'security-audit'] },
+        { id: 'planned-empty', title: 'Future Docs', tasks: ['d1', 'd2'] },
+      ],
+    };
+
+    const layout = logic.computeLineageSwimlaneLayout(pods, { plan }) as Record<string, any>;
+    expect(layout.width).toBe(680);
+    expect(layout.boss.done).toBe(3);
+    expect(layout.boss.total).toBe(7);
+    expect(layout.boss.pillLabel).toBe('Boss · 3/7');
+
+    const top = layout.lanes[0].y;
+    expect(top).toBeGreaterThanOrEqual(40);
+    const last = layout.lanes[layout.lanes.length - 1];
+    expect(Math.abs(layout.boss.y - (top + last.y + last.h) / 2)).toBeLessThanOrEqual(2);
+
+    // Checkout: 2-card row, worktree badge takes priority
+    const checkout = layout.lanes.find((l: any) => l.id === 'checkout');
+    expect(checkout.rightBadgeText).toBe('wt:eng-api-a1c2');
+    expect(checkout.rightBadgeTone).toBe('worktree');
+    expect(checkout.cards.length).toBe(2);
+    expect(checkout.cards[0].x).toBe(148 + 28);
+    expect(checkout.cards[1].x).toBe(148 + 28 + 192 + 72);
+    expect(checkout.innerLinks.some((ln: any) => ln.type === 'row')).toBe(true);
+
+    // Cart: 1-card indented row, active thread badge
+    const cart = layout.lanes.find((l: any) => l.id === 'cart');
+    expect(cart.rightBadgeText).toBe('active thread');
+    expect(cart.rightBadgeTone).toBe('active');
+    expect(cart.cards.length).toBe(1);
+    expect(cart.cards[0].x).toBe(148 + 112);
+
+    // QA: 2 runs + 1 chained subagent = 3 cards across 2 rows with wrap elbow link, verified badge
+    const qa = layout.lanes.find((l: any) => l.id === 'qa');
+    expect(qa.rightBadgeText).toBe('2/3 verified'.replace('2/3', `${qa.done}/${qa.total}`));
+    expect(qa.rightBadgeTone).toBe('done');
+    expect(qa.cards.length).toBe(3);
+    expect(qa.cards[1].isSubagent).toBe(true);
+    expect(qa.cards[1].name).toBe('sub-checker');
+    expect(qa.innerLinks.some((ln: any) => ln.type === 'wrap')).toBe(true);
+
+    // Empty planned thread placeholder
+    const empty = layout.lanes.find((l: any) => l.id === 'planned-empty');
+    expect(empty.cards.length).toBe(1);
+    expect(empty.cards[0].isPlaceholder).toBe(true);
+    expect(empty.cards[0].statusText).toBe('2 planned');
+
+    // On-curve Bezier pulse dot bounds
+    for (const lane of layout.lanes) {
+      const c = lane.bossCurve;
+      expect(c).toBeTruthy();
+      expect(c.dotX).toBeGreaterThanOrEqual(Math.min(c.sx, c.tx) - 1);
+      expect(c.dotX).toBeLessThanOrEqual(Math.max(c.sx, c.tx) + 1);
+      expect(c.dotY).toBeGreaterThanOrEqual(Math.min(c.sy, c.ty) - 2);
+      expect(c.dotY).toBeLessThanOrEqual(Math.max(c.sy, c.ty) + 2);
+    }
+  });
+
+  it('classifyBoardMessageTone and extractBoardMessageTag categorize tones and strip mentions/markdown', () => {
+    expect(logic.classifyBoardMessageTone({ kind: 'help', body: 'Stuck on ACL' })).toBe('help');
+    expect(logic.classifyBoardMessageTone({ body: 'Hit [need-help] please advise' })).toBe('help');
+    expect(logic.classifyBoardMessageTone({ body: 'COMPLETED — 24/24 green' })).toBe('done');
+    expect(logic.classifyBoardMessageTone({ body: '全部测试已通过' })).toBe('done');
+    expect(logic.classifyBoardMessageTone({ body: '@design-ui schema ready for modal' })).toBe('info');
+
+    expect(logic.extractBoardMessageTag({ seq: 3, kind: 'help', body: 'Blocked on permission' }, 16)).toBe(
+      '#3 [need-help]',
+    );
+    const cleaned = logic.extractBoardMessageTag(
+      { seq: 1, body: '@design-ui @qa-tests **COMPLETED**: `schema ready`!' },
+      16,
+    ) as string;
+    expect(cleaned).toBe('#1 schema ready');
+    const truncated = logic.extractBoardMessageTag(
+      { seq: 42, body: 'This is an exceedingly long status message for truncation checks' },
+      12,
+    ) as string;
+    expect(truncated.startsWith('#42 ')).toBe(true);
+    expect(logic.svgTextWidth(truncated.slice(4))).toBeLessThanOrEqual(12 + 1e-9);
+  });
+
+  it('computeBoardOrbitLayout places supervisor at center hub, spaces pentagon evenly, separates adjacent arcs vs hub/chord edges, caps pills & overflow, and stays in bounds', () => {
+    const members = [
+      { name: 'dsh-supervisor', kind: 'supervisor', status: 'active' },
+      { name: 'eng-api', status: 'active' },
+      { name: 'design-ui', status: 'completed' },
+      { name: 'qa-tests', status: 'completed' },
+      { name: 'docs-guide', status: 'completed' },
+      { name: 'security-audit', status: 'needs_assistance' },
+    ];
+    const messages = [
+      { seq: 1, author: 'eng-api', body: '@design-ui schema ready' },
+      { seq: 2, author: 'design-ui', body: '@qa-tests modal diff' },
+      { seq: 3, author: 'security-audit', kind: 'help', body: '@eng-api [need-help] ACL prompt' },
+      { seq: 4, author: 'qa-tests', body: '@docs-guide 24/24 green' },
+      { seq: 5, author: 'eng-api', body: '@qa-tests non-adjacent check' },
+      { seq: 6, author: 'docs-guide', body: 'Broadcast update for all' },
+    ];
+
+    const orbit = logic.computeBoardOrbitLayout({
+      boardId: 'checkout-swarm',
+      members,
+      messages,
+    }) as Record<string, any>;
+
+    expect(orbit.centerHub.memberName).toBe('dsh-supervisor');
+    expect(orbit.outerMembers.some((m: any) => m.name === 'dsh-supervisor')).toBe(false);
+    expect(orbit.outerMembers.length).toBe(5);
+    expect(orbit.outerMembers.map((m: any) => Math.round(m.angleDeg))).toEqual([
+      -126, -54, 18, 90, 162,
+    ]);
+
+    const eArc = orbit.edges.find((e: any) => e.from === 'eng-api' && e.to === 'design-ui');
+    expect(eArc.kind).toBe('arc');
+    const eChord = orbit.edges.find((e: any) => e.from === 'eng-api' && e.to === 'qa-tests');
+    expect(eChord.kind).toBe('chord');
+    const eHub = orbit.edges.find((e: any) => e.from === 'docs-guide' && e.to === '__hub__');
+    expect(eHub.kind).toBe('hub');
+    const eHelp = orbit.edges.find((e: any) => e.from === 'security-audit' && e.to === 'eng-api');
+    expect(eHelp.tone).toBe('help');
+    expect(eHelp.tag).toBe('#3 [need-help]');
+
+    // Verify all nodes and pills fit strictly inside viewport bounds
+    for (const m of orbit.outerMembers) {
+      expect(m.cx - m.r).toBeGreaterThanOrEqual(0);
+      expect(m.cx + m.r).toBeLessThanOrEqual(orbit.width);
+      expect(m.cy - m.r).toBeGreaterThanOrEqual(0);
+      expect(m.pillY + 19).toBeLessThanOrEqual(orbit.height);
+    }
+    for (const e of orbit.edges.filter((x: any) => x.showPill)) {
+      expect(e.pillX - e.pillW / 2).toBeGreaterThanOrEqual(11.9);
+      expect(e.pillX + e.pillW / 2).toBeLessThanOrEqual(orbit.width - 11.9);
+      expect(e.pillY - e.pillH / 2).toBeGreaterThanOrEqual(11.9);
+      expect(e.pillY + e.pillH / 2).toBeLessThanOrEqual(orbit.height - 11.9);
+    }
+
+    // Test symmetric placement for n = 1, 2, 3, 8, 12
+    for (const count of [1, 2, 3, 8, 12]) {
+      const mList = Array.from({ length: count }, (_, i) => ({ name: `w${i}`, status: 'completed' }));
+      const l = logic.computeBoardOrbitLayout({ boardId: 'b', members: mList, messages: [] }) as Record<string, any>;
+      expect(l.outerMembers.length).toBe(count);
+      for (const m of l.outerMembers) {
+        expect(m.cx - m.r).toBeGreaterThanOrEqual(0);
+        expect(m.cx + m.r).toBeLessThanOrEqual(l.width);
+        expect(m.cy - m.r).toBeGreaterThanOrEqual(0);
+        expect(m.pillY + 19).toBeLessThanOrEqual(l.height);
+      }
+    }
+
+    // Test n = 14 caps at 11 + overflow slot, and visible pills cap at 8
+    const bigMembers = Array.from({ length: 14 }, (_, i) => ({ name: `member-${i}`, status: 'completed' }));
+    const bigMessages = Array.from({ length: 12 }, (_, i) => ({
+      seq: i + 1,
+      author: `member-${i}`,
+      body: `@member-${(i + 1) % 14} msg ${i + 1}`,
+    }));
+    const bigOrbit = logic.computeBoardOrbitLayout({
+      boardId: 'big-board',
+      members: bigMembers,
+      messages: bigMessages,
+    }) as Record<string, any>;
+    expect(bigOrbit.outerMembers.length).toBe(12);
+    const overflow = bigOrbit.outerMembers.find((m: any) => m.isOverflow);
+    expect(overflow).toBeTruthy();
+    expect(overflow.overflowCount).toBe(3);
+    expect(overflow.name).toBe('+3 more');
+    expect(bigOrbit.edges.filter((e: any) => e.showPill).length).toBeLessThanOrEqual(8);
+  });
+
+  it('computeBoardOrbitLayout deduplicates visible pills by seq (preferring arc over hub) and prevents pairwise pill overlap', () => {
+    const members = [
+      { name: 'dsh-supervisor', kind: 'supervisor', status: 'active' },
+      { name: 'mcp-auditor', status: 'completed' },
+      { name: 'sonar-reviewer', status: 'completed' },
+      { name: 'app-ui-reviewer', status: 'completed' },
+      { name: 'qa-checker', status: 'completed' },
+    ];
+    const messages = [
+      {
+        seq: 1,
+        author: 'dsh-supervisor',
+        body: '@mcp-auditor @sonar-reviewer @app-ui-reviewer @qa-checker Read-only review dispatch',
+      },
+      {
+        seq: 2,
+        author: 'mcp-auditor',
+        body: '@dsh-supervisor @qa-checker Read-only audit complete',
+      },
+      {
+        seq: 3,
+        author: 'sonar-reviewer',
+        body: '@dsh-supervisor @app-ui-reviewer Read-only review complete',
+      },
+      {
+        seq: 4,
+        author: 'qa-checker',
+        body: '@dsh-supervisor @app-ui-reviewer @sonar-reviewer QA release-readiness summary',
+      },
+    ];
+    const orbit = logic.computeBoardOrbitLayout({
+      boardId: 'swarm-showcase-audit',
+      members,
+      messages,
+    }) as Record<string, any>;
+
+    const pills = orbit.edges.filter((e: any) => e.showPill);
+    expect(pills.length).toBeGreaterThan(0);
+
+    // Each unique seq appears at most once across visible pills
+    const seenSeqs = new Set<number>();
+    for (const p of pills) {
+      expect(seenSeqs.has(p.seq)).toBe(false);
+      seenSeqs.add(p.seq);
+    }
+
+    // For multi-target messages spanning outer arc and hub spoke, outer arc wins
+    for (const seq of [2, 3, 4]) {
+      const winner = pills.find((p: any) => p.seq === seq);
+      expect(winner).toBeTruthy();
+      expect(winner.kind).toBe('arc');
+    }
+
+    // Pairwise non-overlap across all visible pills
+    for (let i = 0; i < pills.length; i += 1) {
+      for (let j = i + 1; j < pills.length; j += 1) {
+        const a = pills[i];
+        const b = pills[j];
+        const overlapX = a.pillW / 2 + b.pillW / 2 - Math.abs(a.pillX - b.pillX);
+        const overlapY = a.pillH / 2 + b.pillH / 2 - Math.abs(a.pillY - b.pillY);
+        expect(overlapX > 0 && overlapY > 0).toBe(false);
+      }
+    }
+
+    // Static verification of unified pan/zoom, animations, and legend CSS variable hoisting
+    const source = fs.readFileSync(appJsPath, 'utf8');
+    expect(source).toContain('graph-canvas-stage');
+    expect(source).toContain('renderSonarZoomBarHtml(state.lineageZoom)');
+    expect(source).toContain('renderSonarZoomBarHtml(state.boardGraphZoom)');
+    expect(source).toContain('<animateMotion');
+    expect(source).toContain('prefersReducedMotion');
+
+    const css = fs.readFileSync(path.join(pluginRoot, 'sidecars', 'dsh_board', 'styles.css'), 'utf8');
+    const graphPanelBlock = css.slice(css.indexOf('.graph-panel {'), css.indexOf('.graph-wrap {'));
+    expect(graphPanelBlock).toContain('--ln-active:');
+    expect(graphPanelBlock).toContain('--bo-info:');
+  });
+
+  it('DshBoardTreeLogic isolates Graph->Board drill-in filters and board selection from the Board tab', () => {
+    // 1. Clean Board tab (global directory) -> click @qa-checker in Graph -> restore on Board tab
+    const initial = {
+      selectedBoardId: '',
+      boardAuthor: '',
+      boardChannel: '',
+      boardSearch: '',
+      boardFromGraph: false,
+      boardTabSaved: null,
+    };
+    const drilled = boardTreeLogic.enterBoardFromGraphState(initial, {
+      boardId: 'swarm-showcase-audit',
+      author: 'qa-checker',
+    }) as Record<string, any>;
+    expect(drilled.selectedBoardId).toBe('swarm-showcase-audit');
+    expect(drilled.boardAuthor).toBe('qa-checker');
+    expect(drilled.boardChannel).toBe('');
+    expect(drilled.boardSearch).toBe('');
+    expect(drilled.boardFromGraph).toBe(true);
+    expect(drilled.needsReload).toBe(true);
+    expect(drilled.boardTabSaved).toEqual({
+      selectedBoardId: '',
+      boardAuthor: '',
+      boardChannel: '',
+      boardSearch: '',
+    });
+
+    const restored = boardTreeLogic.restoreBoardTabState(drilled) as Record<string, any>;
+    expect(restored.changed).toBe(true);
+    expect(restored.needsReload).toBe(true);
+    expect(restored.selectedBoardId).toBe('');
+    expect(restored.boardAuthor).toBe('');
+    expect(restored.boardChannel).toBe('');
+    expect(restored.boardSearch).toBe('');
+    expect(restored.boardFromGraph).toBe(false);
+    expect(restored.boardTabSaved).toBeNull();
+
+    // No-op when not drilled from Graph
+    expect(boardTreeLogic.restoreBoardTabState(restored)).toEqual({
+      changed: false,
+      needsReload: false,
+    });
+
+    // 2. Board tab had custom @mcp-auditor + #ops + search -> drill @qa-checker -> drill #seq pill (author: '') -> restore preserves original Board tab state
+    const custom = {
+      selectedBoardId: 'board-a',
+      boardAuthor: 'mcp-auditor',
+      boardChannel: 'ops',
+      boardSearch: 'acl',
+      boardFromGraph: false,
+      boardTabSaved: null,
+    };
+    const step1 = boardTreeLogic.enterBoardFromGraphState(custom, {
+      boardId: 'board-b',
+      author: 'qa-checker',
+    }) as Record<string, any>;
+    expect(step1.boardTabSaved).toEqual({
+      selectedBoardId: 'board-a',
+      boardAuthor: 'mcp-auditor',
+      boardChannel: 'ops',
+      boardSearch: 'acl',
+    });
+    const step2 = boardTreeLogic.enterBoardFromGraphState(step1, {
+      boardId: 'board-b',
+      author: '',
+    }) as Record<string, any>;
+    expect(step2.boardAuthor).toBe('');
+    expect(step2.boardTabSaved).toEqual(step1.boardTabSaved);
+
+    const back = boardTreeLogic.restoreBoardTabState(step2) as Record<string, any>;
+    expect(back.changed).toBe(true);
+    expect(back.selectedBoardId).toBe('board-a');
+    expect(back.boardAuthor).toBe('mcp-auditor');
+    expect(back.boardChannel).toBe('ops');
+    expect(back.boardSearch).toBe('acl');
+
+    // 3. resolveBoardPollTarget decouples Graph->Board from Board tab selection and channel
+    const graphTarget = boardTreeLogic.resolveBoardPollTarget({
+      activeTab: 'graph',
+      graphView: 'board',
+      graphBoardId: 'board-graph',
+      selectedBoardId: 'board-tab',
+      boardChannel: 'ops',
+      boards: [{ boardId: 'board-fallback' }],
+    }) as Record<string, any>;
+    expect(graphTarget).toEqual({
+      wantBoardData: true,
+      targetBoardId: 'board-graph',
+      channel: '',
+      cacheKey: 'board-graph\0',
+    });
+
+    const boardTarget = boardTreeLogic.resolveBoardPollTarget({
+      activeTab: 'board',
+      graphView: 'board',
+      graphBoardId: 'board-graph',
+      selectedBoardId: 'board-tab',
+      boardChannel: 'ops',
+      boards: [{ boardId: 'board-fallback' }],
+    }) as Record<string, any>;
+    expect(boardTarget).toEqual({
+      wantBoardData: true,
+      targetBoardId: 'board-tab',
+      channel: 'ops',
+      cacheKey: 'board-tab\0ops',
+    });
   });
 });
