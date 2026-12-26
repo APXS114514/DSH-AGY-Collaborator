@@ -120,13 +120,23 @@ describe('MCP Wire Protocol', () => {
     expect((boardCall.structuredContent as { view?: string; conversationWidth?: string })?.view).toBe('board');
     expect((boardCall.structuredContent as { conversationWidth?: string })?.conversationWidth).toBe('fill');
 
-    // Static Swarm plan tool: save -> overwrite -> clear round-trip
-    const planTool = toolsRes.tools.find((t) => t.name === 'dsh_plan_swarm') as {
+    // Verify dsh_wait no longer attaches duplicate inline UI while dsh_dispatch keeps it
+    const dispatchTool = toolsRes.tools.find((t) => t.name === 'dsh_dispatch') as {
+      _meta?: { ui?: { resourceUri?: string } };
+    };
+    const waitTool = toolsRes.tools.find((t) => t.name === 'dsh_wait') as {
       _meta?: unknown;
+    };
+    expect(dispatchTool._meta?.ui?.resourceUri).toBe('ui://agy-dsh-collab/app.html');
+    expect(waitTool._meta).toBeUndefined();
+
+    // Static Swarm plan tool: save -> overwrite -> clear round-trip (with inline Swarm card UI)
+    const planTool = toolsRes.tools.find((t) => t.name === 'dsh_plan_swarm') as {
+      _meta?: { ui?: { resourceUri?: string } };
       description?: string;
     };
     expect(planTool).toBeDefined();
-    expect(planTool._meta).toBeUndefined();
+    expect(planTool._meta?.ui?.resourceUri).toBe('ui://agy-dsh-collab/app.html');
     expect(planTool.description).toContain('plan.json');
 
     const planConvId = 'wire-plan-conv-1';
@@ -150,6 +160,9 @@ describe('MCP Wire Protocol', () => {
     });
     expect(planSaveCall.isError).not.toBe(true);
     const planSave = planSaveCall.structuredContent as {
+      view?: string;
+      rev?: number;
+      runs?: unknown[];
       rootConversationId?: string;
       plan?: {
         title?: string;
@@ -162,6 +175,9 @@ describe('MCP Wire Protocol', () => {
       planPath?: string;
       openBoard?: string;
     };
+    expect(planSave.view).toBe('swarm');
+    expect(typeof planSave.rev).toBe('number');
+    expect(Array.isArray(planSave.runs)).toBe(true);
     expect(planSave.rootConversationId).toBe(planConvId);
     expect(planSave.plan?.title).toBe('Checkpoint 2 Swarm');
     expect(planSave.plan?.goal).toEqual({ title: 'Ship Plan B', line: 'shared + MCP + sidecar' });
@@ -198,18 +214,77 @@ describe('MCP Wire Protocol', () => {
     });
     expect(planMissingGoalCall.isError).toBe(true);
 
+    // Seed a child subagent run to confirm dsh_app_get_timeline resolves lineageRole
+    // and dsh_app_list_runs returns scopedRuns + plan for rootConversationId.
+    const runsDir = path.join(tempHome, 'runs');
+    fs.mkdirSync(runsDir, { recursive: true });
+    const subTaskId = 'task_sub_lineage_1';
+    fs.writeFileSync(
+      path.join(runsDir, `${subTaskId}.meta.json`),
+      JSON.stringify({
+        taskId: subTaskId,
+        dshSessionId: 'dsh_sub_lineage_1',
+        title: 'Subagent QA run',
+        prompt: 'Check lineageRole resolution',
+        cwd: tempHome,
+        agyConversationId: 'child-conv-1',
+        parentConversationId: planConvId,
+        rootConversationId: planConvId,
+        memberName: 'qa-checker',
+        role: 'Verifier',
+        boardId: 'board-plan-1',
+        provider: 'deepseek-official',
+        model: 'deepseek-flash',
+        reasoningEffort: 'high',
+        permissionMode: 'read-only',
+        workspaceMode: 'inherit',
+        status: 'COMPLETED',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        durationMs: 1200,
+        changedFiles: [],
+        members: [],
+        teamTasks: [],
+        stats: { exploredFiles: 0, commandsRun: 0, editedFiles: 0, thoughts: 0, subagents: 0 },
+        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, totalTokens: 0 },
+      }),
+      'utf8',
+    );
+    const scopedListRunsCall = await client.callTool({
+      name: 'dsh_app_list_runs',
+      arguments: { rootConversationId: planConvId, boardId: 'board-plan-1' },
+    });
+    expect(scopedListRunsCall.isError).not.toBe(true);
+    const scopedListRuns = scopedListRunsCall.structuredContent as {
+      scopedRuns?: Array<{ taskId?: string; lineageRole?: string }>;
+      plan?: { title?: string } | null;
+    };
+    expect(scopedListRuns.plan?.title).toBe('Checkpoint 2 Swarm v2');
+    expect(scopedListRuns.scopedRuns?.map((r) => r.taskId)).toContain(subTaskId);
+
+    const timelineCall = await client.callTool({
+      name: 'dsh_app_get_timeline',
+      arguments: { taskId: subTaskId },
+    });
+    expect(timelineCall.isError).not.toBe(true);
+    expect(
+      (timelineCall.structuredContent as { run?: { lineageRole?: string } })?.run?.lineageRole,
+    ).toBe('subagent');
+
     const planClearCall = await client.callTool({
       name: 'dsh_plan_swarm',
       arguments: { conversationId: planConvId, clear: true },
     });
     expect(planClearCall.isError).not.toBe(true);
     const planClear = planClearCall.structuredContent as {
+      view?: string;
       rootConversationId?: string;
       cleared?: boolean;
       plan?: unknown;
       planPath?: string;
       openBoard?: string;
     };
+    expect(planClear.view).toBe('swarm');
     expect(planClear.rootConversationId).toBe(planConvId);
     expect(planClear.cleared).toBe(true);
     expect(planClear.plan).toBeNull();

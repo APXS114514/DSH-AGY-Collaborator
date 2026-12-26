@@ -1184,6 +1184,15 @@ const DshSonarLogic = (() => {
     return Math.max(0.6, Math.min(2.6, Number(z) || 1));
   }
 
+  function clampInspectorHeight(targetPx, stageHeight) {
+    const minH = 116;
+    const h = Number(stageHeight) > 0 ? Number(stageHeight) : 540;
+    const halfMax = Math.max(248, Math.round(h * 0.54));
+    const capH = Math.min(halfMax, Math.max(minH, Math.round(h - 64)));
+    const raw = Number.isFinite(Number(targetPx)) && Number(targetPx) > 0 ? Number(targetPx) : 248;
+    return Math.max(minH, Math.min(capH, Math.round(raw)));
+  }
+
   function getSonarLod(zoom) {
     const z = Number.isFinite(Number(zoom)) ? Number(zoom) : 1;
     if (z < 0.88) return 'compact';
@@ -1232,22 +1241,43 @@ const DshSonarLogic = (() => {
   }
 
   function computeLineageSwimlaneLayout(pods, opts = {}) {
-    const VIEW_W = 680;
-    const BOSS_R = 38;
-    const BOSS_CX = 64;
-    const LANE_X = 148;
-    const LANE_W = 512;
     const LANE_HEAD_H = 30;
     const LANE_PAD_BOTTOM = 16;
-    const CARD_W = 192;
     const CARD_H = 48;
-    const CARD_GAP_X = 72;
-    const CARD_GAP_Y = 14;
-    const LANE_GAP = 16;
     const TOP_PAD = 44;
     const BOTTOM_PAD = 18;
 
     const inputPods = Array.isArray(pods) ? pods.filter(Boolean) : [];
+    const podCount = inputPods.length;
+    const columns = podCount <= 4 ? 1 : podCount <= 10 ? 2 : 3;
+
+    const VIEW_W = columns === 1 ? 680 : columns === 2 ? 1156 : 1468;
+    const BOSS_R = columns === 3 ? 36 : 38;
+    const BOSS_CX = columns === 1 ? 64 : columns === 2 ? 578 : 734;
+    const BOSS_CY_FIXED = columns === 3 ? 62 : 0;
+    const LANE_W = columns === 1 ? 512 : columns === 2 ? 468 : 436;
+    const CARD_W = columns === 1 ? 192 : columns === 2 ? 186 : 180;
+    const CARD_GAP_X = columns === 1 ? 72 : columns === 2 ? 48 : 36;
+    const CARD_GAP_Y = columns === 1 ? 14 : 12;
+    const LANE_GAP = columns === 1 ? 16 : 14;
+    const CARD_PAD_X = columns === 1 ? 28 : columns === 2 ? 24 : 20;
+    const SOLO_CARD_OFFSET = Math.round((LANE_W - CARD_W) / 2) === 160 ? 112 : Math.round((LANE_W - CARD_W) / 2);
+
+    const COL_CONFIG =
+      columns === 1
+        ? [{ laneX: 148, side: 'right', gutterX: 132 }]
+        : columns === 2
+          ? [
+              { laneX: 668, side: 'right', gutterX: 652 },
+              { laneX: 20, side: 'left', gutterX: 504 },
+            ]
+          : [
+              { laneX: 48, side: 'down', gutterX: 32 },
+              { laneX: 530, side: 'down', gutterX: 514 },
+              { laneX: 1012, side: 'down', gutterX: 996 },
+            ];
+    const LANES_TOP = columns === 3 ? 134 : TOP_PAD;
+    const colY = COL_CONFIG.map(() => LANES_TOP);
     const hasPlanThreads = Array.isArray(opts?.plan?.threads) && opts.plan.threads.length > 0;
     const planOrderMap = new Map();
     if (hasPlanThreads) {
@@ -1315,7 +1345,6 @@ const DshSonarLogic = (() => {
         : {};
 
     const lanes = [];
-    let cursorY = TOP_PAD;
     let totalDone = 0;
     let totalCount = 0;
 
@@ -1431,8 +1460,14 @@ const DshSonarLogic = (() => {
       }
 
       const rowsCount = Math.ceil(entries.length / 2);
-      const laneY = cursorY;
       const laneH = LANE_HEAD_H + rowsCount * CARD_H + (rowsCount - 1) * CARD_GAP_Y + LANE_PAD_BOTTOM;
+      let colIdx = 0;
+      for (let ci = 1; ci < colY.length; ci += 1) {
+        if (colY[ci] < colY[colIdx]) colIdx = ci;
+      }
+      const colCfg = COL_CONFIG[colIdx];
+      const laneX = colCfg.laneX;
+      const laneY = colY[colIdx];
       const cards = [];
       for (let i = 0; i < entries.length; i += 1) {
         const row = Math.floor(i / 2);
@@ -1440,8 +1475,8 @@ const DshSonarLogic = (() => {
         const rowLen = Math.min(2, entries.length - row * 2);
         const x =
           rowLen === 1
-            ? LANE_X + 112
-            : LANE_X + 28 + col * (CARD_W + CARD_GAP_X);
+            ? laneX + SOLO_CARD_OFFSET
+            : laneX + CARD_PAD_X + col * (CARD_W + CARD_GAP_X);
         const y = laneY + LANE_HEAD_H + row * (CARD_H + CARD_GAP_Y);
         cards.push({ ...entries[i], x, y, w: CARD_W, h: CARD_H, row, col });
       }
@@ -1527,10 +1562,13 @@ const DshSonarLogic = (() => {
         status: laneStatus,
         done: Math.min(done, total),
         total,
-        x: LANE_X,
+        x: laneX,
         y: laneY,
         w: LANE_W,
         h: laneH,
+        colIdx,
+        side: colCfg.side,
+        gutterX: colCfg.gutterX,
         rightBadgeText,
         rightBadgeTone,
         cards,
@@ -1538,30 +1576,20 @@ const DshSonarLogic = (() => {
         bossCurve: null,
       });
 
-      cursorY += laneH + LANE_GAP;
+      colY[colIdx] += laneH + LANE_GAP;
     });
 
-    const stackTop = lanes.length > 0 ? lanes[0].y : TOP_PAD;
-    const stackBottom = lanes.length > 0 ? lanes[lanes.length - 1].y + lanes[lanes.length - 1].h : TOP_PAD + 120;
-    const bossCy = Math.max(TOP_PAD + BOSS_R + 12, Math.round((stackTop + stackBottom) / 2));
+    const stackTop = lanes.length > 0 ? Math.min(...lanes.map((l) => l.y)) : LANES_TOP;
+    const stackBottom = lanes.length > 0 ? Math.max(...lanes.map((l) => l.y + l.h)) : LANES_TOP + 120;
+    const bossCy =
+      columns === 3
+        ? BOSS_CY_FIXED
+        : Math.max(TOP_PAD + BOSS_R + 12, Math.round((stackTop + stackBottom) / 2));
     const pillLabel = `Boss · ${totalDone}/${totalCount}`;
     const pillW = Math.max(66, Math.ceil(svgTextWidth(pillLabel) * 6.2) + 18);
 
-    const sx = BOSS_CX + BOSS_R;
-    const sy = bossCy;
     for (const lane of lanes) {
       const firstCard = lane.cards[0];
-      const tx = firstCard ? firstCard.x : lane.x;
-      const ty = firstCard ? firstCard.y + CARD_H / 2 : lane.y + lane.h / 2;
-      const dx = tx - sx;
-      const c1x = sx + Math.max(36, dx * 0.42);
-      const c1y = sy;
-      const c2x = tx - Math.max(44, dx * 0.44);
-      const c2y = ty;
-      const t = 0.56;
-      const mt = 1 - t;
-      const dotX = mt * mt * mt * sx + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * tx;
-      const dotY = mt * mt * mt * sy + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * ty;
       const tone =
         lane.status === 'active'
           ? 'active'
@@ -1570,24 +1598,104 @@ const DshSonarLogic = (() => {
             : lane.status === 'failed'
               ? 'failed'
               : 'done';
-      lane.bossCurve = {
-        sx,
-        sy,
-        c1x,
-        c1y,
-        c2x,
-        c2y,
-        tx,
-        ty,
-        d: `M${sx.toFixed(1)} ${sy.toFixed(1)} C${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
-        dotX: Number(dotX.toFixed(1)),
-        dotY: Number(dotY.toFixed(1)),
-        tone,
-      };
+      if (columns === 3) {
+        const sx = BOSS_CX;
+        const sy = bossCy + BOSS_R;
+        const gutterX = lane.gutterX;
+        const tx = lane.x;
+        const ty = firstCard ? firstCard.y + CARD_H / 2 : lane.y + lane.h / 2;
+        const corY = 120;
+        const rTurn = 10;
+        const dirX = gutterX < sx ? -1 : 1;
+        const d =
+          `M${sx.toFixed(1)} ${sy.toFixed(1)} ` +
+          `L${sx.toFixed(1)} ${(corY - rTurn).toFixed(1)} ` +
+          `Q${sx.toFixed(1)} ${corY.toFixed(1)}, ${(sx + dirX * rTurn).toFixed(1)} ${corY.toFixed(1)} ` +
+          `L${(gutterX - dirX * rTurn).toFixed(1)} ${corY.toFixed(1)} ` +
+          `Q${gutterX.toFixed(1)} ${corY.toFixed(1)}, ${gutterX.toFixed(1)} ${(corY + rTurn).toFixed(1)} ` +
+          `L${gutterX.toFixed(1)} ${(ty - rTurn).toFixed(1)} ` +
+          `Q${gutterX.toFixed(1)} ${ty.toFixed(1)}, ${(gutterX + rTurn).toFixed(1)} ${ty.toFixed(1)} ` +
+          `L${tx.toFixed(1)} ${ty.toFixed(1)}`;
+        lane.bossCurve = {
+          sx,
+          sy,
+          c1x: sx,
+          c1y: corY,
+          c2x: gutterX,
+          c2y: ty,
+          tx,
+          ty,
+          d,
+          dotX: gutterX,
+          dotY: Number(((corY + ty) / 2).toFixed(1)),
+          tone,
+        };
+      } else if (lane.side === 'left') {
+        const firstRowCards = lane.cards.filter((c) => c.row === 0);
+        const anchorCard =
+          firstRowCards.length > 0 ? firstRowCards[firstRowCards.length - 1] : firstCard;
+        const sx = BOSS_CX - BOSS_R;
+        const sy = bossCy;
+        const tx = anchorCard ? anchorCard.x + CARD_W : lane.x + lane.w;
+        const ty = anchorCard ? anchorCard.y + CARD_H / 2 : lane.y + lane.h / 2;
+        const dx = sx - tx;
+        const c1x = sx - Math.max(36, dx * 0.42);
+        const c1y = sy;
+        const c2x = tx + Math.max(44, dx * 0.44);
+        const c2y = ty;
+        const t = 0.56;
+        const mt = 1 - t;
+        const dotX = mt * mt * mt * sx + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * tx;
+        const dotY = mt * mt * mt * sy + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * ty;
+        lane.bossCurve = {
+          sx,
+          sy,
+          c1x,
+          c1y,
+          c2x,
+          c2y,
+          tx,
+          ty,
+          d: `M${sx.toFixed(1)} ${sy.toFixed(1)} C${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+          dotX: Number(dotX.toFixed(1)),
+          dotY: Number(dotY.toFixed(1)),
+          tone,
+        };
+      } else {
+        const sx = BOSS_CX + BOSS_R;
+        const sy = bossCy;
+        const tx = firstCard ? firstCard.x : lane.x;
+        const ty = firstCard ? firstCard.y + CARD_H / 2 : lane.y + lane.h / 2;
+        const dx = tx - sx;
+        const c1x = sx + Math.max(36, dx * 0.42);
+        const c1y = sy;
+        const c2x = tx - Math.max(44, dx * 0.44);
+        const c2y = ty;
+        const t = 0.56;
+        const mt = 1 - t;
+        const dotX = mt * mt * mt * sx + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * tx;
+        const dotY = mt * mt * mt * sy + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * ty;
+        lane.bossCurve = {
+          sx,
+          sy,
+          c1x,
+          c1y,
+          c2x,
+          c2y,
+          tx,
+          ty,
+          d: `M${sx.toFixed(1)} ${sy.toFixed(1)} C${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`,
+          dotX: Number(dotX.toFixed(1)),
+          dotY: Number(dotY.toFixed(1)),
+          tone,
+        };
+      }
     }
 
-    const totalHeight = Math.max(240, Math.ceil(cursorY - LANE_GAP + BOTTOM_PAD));
+    const maxColBottom = Math.max(...colY.map((y) => y - LANE_GAP), LANES_TOP);
+    const totalHeight = Math.max(240, Math.ceil(maxColBottom + BOTTOM_PAD));
     return {
+      columns,
       width: VIEW_W,
       height: totalHeight,
       boss: {
@@ -2163,6 +2271,7 @@ const DshSonarLogic = (() => {
     sortRunsForPod,
     layoutSonarPods,
     clampSonarZoom,
+    clampInspectorHeight,
     getSonarLod,
     computeFitViewBox,
     clusterStatusOf,
@@ -3479,6 +3588,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     boardGraphZoom: 1,
     boardGraphPanX: 0,
     boardGraphPanY: 0,
+    inspectorHeight: 0,
     sessionPlan: null,
     planSig: '',
     projects: [],
@@ -3562,6 +3672,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   let lineageLastLayout = null;
   let sonarSuppressClick = false;
   let sonarDragState = null;
+  let inspResizeState = null;
 
   const FALLBACK_CATALOG = {
     provider: 'deepseek-official',
@@ -6762,12 +6873,16 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   }
 
   function selectSonarPodInPlace(podId) {
-    state.sonarSelectedPodId = podId || '';
-    const isBoss = podId === DshSonarLogic.BOSS_NODE_ID;
+    const nextId = podId || '';
+    if (nextId !== state.sonarSelectedPodId) {
+      state.inspectorHeight = 0;
+    }
+    state.sonarSelectedPodId = nextId;
+    const isBoss = nextId === DshSonarLogic.BOSS_NODE_ID;
     const panel = $('graph-panel');
     if (panel) {
       panel.querySelectorAll('.sonar-pod').forEach((el) => {
-        el.classList.toggle('is-selected', Boolean(podId) && !isBoss && el.dataset.podId === podId);
+        el.classList.toggle('is-selected', Boolean(nextId) && !isBoss && el.dataset.podId === nextId);
       });
       panel.querySelectorAll('.sonar-boss, .ln-boss').forEach((el) => {
         el.classList.toggle('is-selected', isBoss);
@@ -6784,6 +6899,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
             : null;
         slot.innerHTML = node ? renderSonarInspector(node) : '';
       }
+      const stage = slot.closest?.('.graph-canvas-stage') || getGraphStageEl();
+      if (stage) stage.classList.toggle('has-inspector', Boolean(slot.innerHTML.trim()));
     }
   }
 
@@ -7149,6 +7266,16 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     </button>`;
   }
 
+  function renderInspectorHandleHtml() {
+    return '<div class="sonar-insp-handle" data-insp-resize role="separator" aria-orientation="horizontal" aria-label="Drag to resize inspector" title="Drag up/down to resize (double-click to toggle half height)"><span></span></div>';
+  }
+
+  function inspectorSizeStyle() {
+    return state.inspectorHeight > 0
+      ? ` style="--insp-max-h:${Math.round(state.inspectorHeight)}px"`
+      : '';
+  }
+
   function renderSonarBossInspector(layout) {
     const boss = layout?.boss || { done: 0, total: 0 };
     const scopedRuns = DshSonarLogic.sortRunsForPod(filteredGraphRuns());
@@ -7190,7 +7317,8 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const body = scopedRuns.length
       ? scopedRuns.map((r) => sonarInspectorMemberRowHtml(r, null)).join('')
       : '<div class="sonar-insp-empty">No member runs in current scope.</div>';
-    return `<section class="sonar-inspector sonar-boss-inspector" aria-label="Boss session inspector">
+    return `<section class="sonar-inspector sonar-boss-inspector" aria-label="Boss session inspector"${inspectorSizeStyle()}>
+      ${renderInspectorHandleHtml()}
       <div class="sonar-insp-head">
         ${pixelWhaleTileHtml('boss', 'boss', bossStatus, 28)}
         <div class="sonar-insp-head-main">
@@ -7204,9 +7332,11 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         </div>
         <button type="button" class="icon-btn sonar-insp-close" data-close-inspector aria-label="Close session inspector" title="Close">×</button>
       </div>
-      ${goalHtml}
-      ${needsHtml}
-      <div class="sonar-insp-body">${body}</div>
+      <div class="sonar-insp-scroll">
+        ${goalHtml}
+        ${needsHtml}
+        <div class="sonar-insp-body">${body}</div>
+      </div>
     </section>`;
   }
 
@@ -7241,9 +7371,28 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         .join('');
       body = rows || '<div class="sonar-insp-empty">No member runs matched this pod yet.</div>';
     }
+    const allInspRuns = node.isOverflow
+      ? (Array.isArray(node.overflowPods) ? node.overflowPods : []).flatMap((p) =>
+          Array.isArray(p?.runs) ? p.runs : [],
+        )
+      : Array.isArray(node.runs)
+        ? node.runs
+        : [];
+    const wtBranches = [
+      ...new Set(
+        allInspRuns
+          .map((r) => String(r?.worktree?.branch || '').trim())
+          .filter(Boolean),
+      ),
+    ];
+    const wtSuffix =
+      wtBranches.length > 0
+        ? ` · wt:${wtBranches[0]}${wtBranches.length > 1 ? ` +${wtBranches.length - 1}` : ''}`
+        : '';
     const tokSuffix = node.totalTokens > 0 ? ` · ${formatCompactTokens(node.totalTokens)}` : '';
-    const subText = `${node.done} of ${node.total} done${tokSuffix}`;
-    return `<section class="sonar-inspector" aria-label="Pod inspector">
+    const subText = `${node.done} of ${node.total} done${tokSuffix}${wtSuffix}`;
+    return `<section class="sonar-inspector" aria-label="Pod inspector"${inspectorSizeStyle()}>
+      ${renderInspectorHandleHtml()}
       <div class="sonar-insp-head">
         <div class="sonar-insp-head-main">
           <div class="sonar-insp-title">${esc(node.title || 'Pod')}</div>
@@ -7306,13 +7455,13 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       ? `<button type="button" class="sonar-wave-hint" data-sonar-switch-all title="Switch to All history">1 in latest wave · View all (${state.runs.length})</button>`
       : '';
     return `
-      <div class="sonar-stage graph-canvas-stage" data-graph-kind="sonar" data-sonar-lod="${esc(lod)}" data-base-vb="${esc(`${base.x} ${base.y} ${base.width} ${base.height}`)}">
-        <svg class="sonar-svg graph-canvas-svg" viewBox="${esc(vbStr)}" role="img" aria-label="Sonar whale pod radar">${stageSvg}</svg>
+      <div class="sonar-stage graph-canvas-stage${inspector ? ' has-inspector' : ''}" data-graph-kind="sonar" data-sonar-lod="${esc(lod)}" data-base-vb="${esc(`${base.x} ${base.y} ${base.width} ${base.height}`)}">
+        <svg class="sonar-svg graph-canvas-svg" viewBox="${esc(vbStr)}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Sonar whale pod radar">${stageSvg}</svg>
         ${renderSonarZoomBarHtml(zoom)}
         ${waveHint}
+        <div class="sonar-inspector-slot">${inspector}</div>
       </div>
       ${legend}
-      <div class="sonar-inspector-slot">${inspector}</div>
     `;
   }
 
@@ -7477,7 +7626,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     </g>`;
 
     const svg = `
-      <svg class="lineage-svg graph-canvas-svg" viewBox="${esc(vbStr)}" role="img" aria-label="Execution lineage graph">
+      <svg class="lineage-svg graph-canvas-svg" viewBox="${esc(vbStr)}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Execution lineage graph">
         <defs>
           <filter id="ln-glow-active" x="-30%" y="-30%" width="160%" height="160%">
             <feGaussianBlur stdDeviation="2.4" result="blur"/>
@@ -7507,7 +7656,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     `;
     const bossInspectorHtml = bossSelected ? renderSonarBossInspector(lineageLastLayout) : '';
     const dag = renderTeamTasksDag();
-    return `<div class="lineage-stage graph-canvas-stage" data-graph-kind="lineage" data-base-vb="0 0 ${layout.width} ${layout.height}">${svg}${renderSonarZoomBarHtml(state.lineageZoom)}</div>${legend}<div class="sonar-inspector-slot">${bossInspectorHtml}</div>${dag}`;
+    return `<div class="lineage-stage graph-canvas-stage${bossInspectorHtml ? ' has-inspector' : ''}" data-graph-kind="lineage" data-base-vb="0 0 ${layout.width} ${layout.height}">${svg}${renderSonarZoomBarHtml(state.lineageZoom)}<div class="sonar-inspector-slot">${bossInspectorHtml}</div></div>${legend}${dag}`;
   }
 
   function renderBoardFlowGraph() {
@@ -10344,7 +10493,9 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     }
     const bossEl = e.target.closest?.('[data-boss-hub]');
     if (bossEl) {
-      selectSonarPodInPlace(DshSonarLogic.BOSS_NODE_ID);
+      const nextId =
+        state.sonarSelectedPodId === DshSonarLogic.BOSS_NODE_ID ? '' : DshSonarLogic.BOSS_NODE_ID;
+      selectSonarPodInPlace(nextId);
       return;
     }
     const podEl = e.target.closest?.('[data-pod-id]');
@@ -10394,6 +10545,16 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         }
         if (tab === 'models') void loadModels(false);
       }
+      return;
+    }
+    if (
+      state.sonarSelectedPodId &&
+      e.target.closest?.('.graph-canvas-stage') &&
+      !e.target.closest?.(
+        '.sonar-inspector-slot, .sonar-zoom-bar, .sonar-wave-hint, [data-pod-id], [data-boss-hub], [data-task-id], [data-board-author], [data-board-jump-seq], [data-board-open]',
+      )
+    ) {
+      selectSonarPodInPlace('');
     }
   });
 
@@ -10408,6 +10569,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   $('graph-panel')?.addEventListener(
     'wheel',
     (e) => {
+      if (e.target.closest?.('.sonar-inspector-slot')) return;
       const stage = e.target.closest?.('.graph-canvas-stage');
       if (!stage) return;
       const svg = stage.querySelector('.graph-canvas-svg');
@@ -10428,6 +10590,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   );
 
   $('graph-panel')?.addEventListener('mousedown', (e) => {
+    if (e.target.closest?.('.sonar-inspector-slot')) return;
     if (
       e.button === 1 &&
       e.target.closest?.('.graph-canvas-stage') &&
@@ -10438,7 +10601,32 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   });
 
   $('graph-panel')?.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest?.('[data-insp-resize]');
+    if (handle) {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const card = handle.closest('.sonar-inspector');
+      const stage = handle.closest('.graph-canvas-stage');
+      if (!card || !stage) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = card.getBoundingClientRect();
+      const stageRect = stage.getBoundingClientRect();
+      inspResizeState = {
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startH: Math.round(rect.height) || 248,
+        stageH: Math.round(stageRect.height) || 540,
+        card,
+        handle,
+      };
+      card.classList.add('is-resizing');
+      try {
+        handle.setPointerCapture?.(e.pointerId);
+      } catch {}
+      return;
+    }
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+    if (e.target.closest?.('.sonar-inspector-slot')) return;
     if (e.button === 1) e.preventDefault();
     const stage = e.target.closest?.('.graph-canvas-stage');
     if (!stage) return;
@@ -10467,6 +10655,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   });
 
   $('graph-panel')?.addEventListener('auxclick', (e) => {
+    if (e.target.closest?.('.sonar-inspector-slot')) return;
     if (e.button === 1 && e.target.closest?.('.graph-canvas-stage')) {
       e.preventDefault();
     }
@@ -10490,13 +10679,12 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     const vbWidth = drag.base.width / drag.zoom;
     const vbHeight = drag.base.height / drag.zoom;
     const rect = drag.svg.getBoundingClientRect();
-    const worldPerPxX = vbWidth / (rect.width || 1);
-    const worldPerPxY = vbHeight / (rect.height || 1);
+    const worldPerPx = Math.max(vbWidth / (rect.width || 1), vbHeight / (rect.height || 1));
     setGraphViewportFields(
       drag.view,
       drag.zoom,
-      drag.startPanX - dx * worldPerPxX,
-      drag.startPanY - dy * worldPerPxY,
+      drag.startPanX - dx * worldPerPx,
+      drag.startPanY - dy * worldPerPx,
       drag.base,
     );
     updateGraphViewBoxDom(drag.stage);
@@ -10525,7 +10713,50 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   window.addEventListener('pointerup', endSonarDrag);
   window.addEventListener('pointercancel', endSonarDrag);
 
+  const moveInspResize = (e) => {
+    const rz = inspResizeState;
+    if (!rz || e.pointerId !== rz.pointerId) return;
+    const deltaY = rz.startY - e.clientY;
+    const nextH = DshSonarLogic.clampInspectorHeight(rz.startH + deltaY, rz.stageH);
+    state.inspectorHeight = nextH;
+    rz.card.style.setProperty('--insp-max-h', `${nextH}px`);
+  };
+  const endInspResize = (e) => {
+    const rz = inspResizeState;
+    if (!rz) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== rz.pointerId) return;
+    inspResizeState = null;
+    try {
+      rz.card.classList.remove('is-resizing');
+      rz.handle.releasePointerCapture?.(rz.pointerId);
+    } catch {}
+  };
+  window.addEventListener('pointermove', moveInspResize);
+  $('graph-panel')?.addEventListener('pointerup', endInspResize);
+  $('graph-panel')?.addEventListener('pointercancel', endInspResize);
+  window.addEventListener('pointerup', endInspResize);
+  window.addEventListener('pointercancel', endInspResize);
+
   $('graph-panel')?.addEventListener('dblclick', (e) => {
+    const handle = e.target.closest?.('[data-insp-resize]');
+    if (handle) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = handle.closest('.sonar-inspector');
+      const stage = handle.closest('.graph-canvas-stage');
+      if (!card || !stage) return;
+      const stageH = Math.round(stage.getBoundingClientRect().height) || 540;
+      const halfH = DshSonarLogic.clampInspectorHeight(9999, stageH);
+      if (state.inspectorHeight > 0 && state.inspectorHeight >= halfH - 8) {
+        state.inspectorHeight = 0;
+        card.style.removeProperty('--insp-max-h');
+      } else {
+        state.inspectorHeight = halfH;
+        card.style.setProperty('--insp-max-h', `${halfH}px`);
+      }
+      return;
+    }
+    if (e.target.closest?.('.sonar-inspector-slot')) return;
     const stage = e.target.closest?.('.graph-canvas-stage');
     if (!stage) return;
     if (e.target.closest?.('.sonar-zoom-bar')) return;

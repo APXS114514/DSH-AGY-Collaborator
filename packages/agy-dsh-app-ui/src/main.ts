@@ -41,6 +41,7 @@ import {
   formatInlineCollapsedSummary,
   formatRoleKindLabel,
   formatStatusLabel,
+  formatSwarmNodeSubtitle,
   isActiveStatus,
   isGlobReadEvent,
   isRedundantPermissionEvent,
@@ -52,6 +53,7 @@ import {
   renderMarkdownProse,
   resolveBoardHierarchyMeta,
   resolveWorkspaceFilePath,
+  selectSwarmCardRuns,
   summarizeExploreGroup,
   workspaceShortName,
   type BoardMemberItem,
@@ -65,6 +67,7 @@ import {
   type SessionGroupSummary,
   type SessionModelPolicyEntry,
   type SessionModelsResponse,
+  type SwarmPlanSummary,
   type TeamTaskItem,
   type TimelineEventItem,
   type TraceFilter,
@@ -100,8 +103,15 @@ interface FlatTask extends TeamTaskItem {
 
 const state = {
   loading: true,
-  mode: 'board' as 'board' | 'task',
+  mode: 'board' as 'board' | 'task' | 'swarm',
   enteredFromBoard: false,
+  enteredFromSwarm: false,
+  swarmRootConvId: '',
+  swarmPlan: null as SwarmPlanSummary | null,
+  swarmRuns: [] as RunSummary[],
+  swarmCleared: false,
+  swarmInspectTaskId: '',
+  swarmShowAll: false,
   boardTab: 'runs' as 'runs' | 'members' | 'models' | 'tasks' | 'board',
   statusFilter: 'ALL' as 'ALL' | 'ACTIVE' | 'COMPLETED' | 'FAILED',
   cwdFilter: '',
@@ -1692,6 +1702,83 @@ function renderTokenBarHtml(usage?: RunSummary['usage']): string {
   </div>`;
 }
 
+function effectiveLineageRoleOf(run?: RunSummary): string | undefined {
+  if (run?.lineageRole) return run.lineageRole;
+  if (
+    run?.parentConversationId &&
+    run?.agyConversationId &&
+    run.parentConversationId !== run.agyConversationId
+  ) {
+    return 'subagent';
+  }
+  return undefined;
+}
+
+function renderSwarmView(): string {
+  const wave = selectSwarmCardRuns(state.swarmRuns, state.swarmPlan);
+  if (state.swarmCleared && !wave.length) {
+    return '<div class="ag-swarm-card is-cleared"><span class="ag-swarm-heading">Swarm plan cleared.</span></div>';
+  }
+  const focus =
+    wave.find((r) => r.status === 'WAITING_APPROVAL' || r.status === 'WAITING_QUESTION' || r.status === 'NEEDS_ASSISTANCE') ||
+    (state.swarmInspectTaskId ? wave.find((r) => r.taskId === state.swarmInspectTaskId) : undefined);
+  const activeCount = wave.filter((r) => isActiveStatus(r.status)).length;
+  const doneCount = wave.filter((r) => r.status === 'COMPLETED').length;
+  const planTitle = state.swarmPlan?.title || state.swarmPlan?.goal?.title || 'Swarm Nodes';
+  const suffix = focus
+    ? ` · @${focus.memberName || focus.role || 'worker'}`
+    : activeCount
+      ? ` · ${activeCount} active`
+      : '';
+  const progress = wave.length
+    ? `${doneCount}/${wave.length}`
+    : state.swarmPlan?.threads?.length
+      ? `${state.swarmPlan.threads.length} planned`
+      : '';
+  const ctas: Record<string, string> = {
+    approval: 'Needs approval →',
+    question: 'Needs answer →',
+    help: 'Needs help →',
+    failed: 'Failed →',
+  };
+  let listHtml = '';
+  if (wave.length) {
+    const visible = state.swarmShowAll ? wave : wave.filter((r, i) => i < 6 || isActiveStatus(r.status));
+    listHtml =
+      visible
+        .map((r) => {
+          const sub = formatSwarmNodeSubtitle(r);
+          const insp = Boolean(state.swarmInspectTaskId && r.taskId === state.swarmInspectTaskId);
+          const wk = whaleKindOf(r.memberName, r.role, 'executor', effectiveLineageRoleOf(r));
+          const tone =
+            sub.ctaKind === 'approval' || sub.ctaKind === 'question'
+              ? ' is-attention'
+              : sub.ctaKind === 'help'
+                ? ' is-help'
+                : sub.ctaKind === 'failed'
+                  ? ' is-failed'
+                  : '';
+          const cta = ctas[sub.ctaKind] || (insp ? 'Inspecting →' : sub.ctaKind === 'running' ? `${formatDuration(r.durationMs)} →` : '→');
+          return `<button type="button" class="ag-swarm-row${tone}${insp ? ' is-inspecting' : ''}" data-action="open-swarm-run" data-task-id="${esc(r.taskId)}">${pixelWhaleTileHtml(r.memberName || r.role || 'dsh', wk, r.status, 34)}<span class="ag-swarm-row-main"><span class="ag-swarm-row-name">@${esc(r.memberName || r.role || 'worker')}</span><span class="ag-swarm-row-sub">${esc(sub.primary)}${sub.tokensText ? ` <span class="ag-inline-sep">·</span> <span class="ag-mono ag-tabular">${esc(sub.tokensText)}</span>` : ''}</span></span><span class="ag-swarm-row-cta ag-tabular">${esc(cta)}</span></button>`;
+        })
+        .join('') +
+      (wave.length > visible.length || (state.swarmShowAll && wave.length > 6)
+        ? `<button type="button" class="ag-swarm-more" data-action="toggle-swarm-show-all">${state.swarmShowAll ? 'Show fewer' : `Show all ${wave.length} workers`}</button>`
+        : '');
+  } else if (state.swarmPlan?.threads?.length) {
+    listHtml = state.swarmPlan.threads
+      .slice(0, 6)
+      .map((t) => {
+        const preview = t.goal || t.tasks?.slice(0, 2).join(', ') || '';
+        return `<div class="ag-swarm-row is-queued">${pixelWhaleTileHtml(t.id || t.title, 'subagent', 'RUNNING', 34)}<span class="ag-swarm-row-main"><span class="ag-swarm-row-name">${esc(t.title)}</span>${preview ? `<span class="ag-swarm-row-sub">${esc(preview)}</span>` : ''}</span><span class="ag-swarm-row-cta ag-shimmer">Launching…</span></div>`;
+      })
+      .join('');
+  } else {
+    listHtml = '<div class="ag-swarm-row is-queued"><span class="ag-swarm-row-sub ag-shimmer">Starting swarm supervisor…</span></div>';
+  }
+  return `<section class="ag-swarm-card"><div class="ag-swarm-head"><span class="ag-swarm-heading" title="${esc(state.swarmPlan?.goal?.line || planTitle)}">${esc(planTitle)}${esc(suffix)}${progress ? ` <span class="ag-swarm-count ag-tabular">${esc(progress)}</span>` : ''}</span><button type="button" class="ag-icon-btn" data-action="refresh-swarm" ${state.busy ? 'disabled' : ''} title="Refresh">${iconRefresh()}</button></div>${state.notice ? `<div class="ag-notice ag-error-text">${esc(state.notice)}</div>` : ''}<div class="ag-swarm-list">${listHtml}</div></section>`;
+}
+
 function renderTaskView(): string {
   const run = state.run;
   const active = isActiveStatus(run?.status);
@@ -1708,7 +1795,7 @@ function renderTaskView(): string {
   const cmdCount = cleanedActivity.filter((e) => e.kind === 'ran').length;
   const changedFiles = collectChangedFiles(run, state.events);
   const whaleName = run?.memberName || run?.role || 'dsh';
-  const whaleKind = whaleKindOf(run?.memberName, run?.role, 'executor', run?.lineageRole);
+  const whaleKind = whaleKindOf(run?.memberName, run?.role, 'executor', effectiveLineageRoleOf(run));
 
   const memberStrip =
     run && ((run.members?.length ?? 0) > 1 || run.teamEnabled || (run.teamTasks?.length ?? 0) > 0)
@@ -1752,9 +1839,13 @@ function renderTaskView(): string {
     }
   </div>`;
 
+  const backBtn = state.enteredFromSwarm
+    ? `<button type="button" class="ag-ghost-btn sm ag-board-back-btn" data-action="back-swarm" title="Back to Swarm">${iconBack(13)}<span>Back to Swarm</span></button>`
+    : `<button type="button" class="ag-icon-btn" data-action="back-board" title="Back to board">${iconBack()}</button>`;
+
   const boardHeader = `<div class="ag-detail-head">
     <div class="ag-detail-head-row ag-detail-head-top">
-      <button type="button" class="ag-icon-btn" data-action="back-board" title="Back to board">${iconBack()}</button>
+      ${backBtn}
       ${pixelWhaleTileHtml(whaleName, whaleKind, run?.status, 36)}
       <h1 class="ag-detail-title" title="${esc(run?.title ?? '')}">${esc(cleanRunTitle(run) || 'Run')}</h1>
     </div>
@@ -1897,14 +1988,15 @@ function renderTaskView(): string {
     ${replyHtml}
   `;
 
+  const useDetailHeader = state.enteredFromBoard || state.enteredFromSwarm;
   return `
-    <div class="ag-task-shell${state.enteredFromBoard ? ' from-board' : ''}">
-      ${state.enteredFromBoard ? boardHeader : inlineHeader}
+    <div class="ag-task-shell${state.enteredFromBoard ? ' from-board' : state.enteredFromSwarm ? ' from-swarm' : ''}">
+      ${useDetailHeader ? boardHeader : inlineHeader}
       ${state.notice ? `<div class="ag-notice ag-error-text">${esc(state.notice)}</div>` : ''}
       ${
         state.collapsed
           ? ''
-          : state.enteredFromBoard
+          : useDetailHeader
             ? expandedBody
             : `<div class="ag-inline-rail">
                 <div class="ag-inline-meta-row">
@@ -1922,7 +2014,10 @@ function renderTaskView(): string {
 function render(): void {
   if (state.loading) return;
   if (typeof document !== 'undefined' && document.body) {
-    document.body.classList.toggle('is-inline-task', state.mode === 'task' && !state.enteredFromBoard);
+    document.body.classList.toggle(
+      'is-inline-task',
+      (state.mode === 'task' && !state.enteredFromBoard) || state.mode === 'swarm',
+    );
   }
   const focusId = document.activeElement?.id;
   const selStart =
@@ -1930,7 +2025,12 @@ function render(): void {
   const selEnd =
     document.activeElement instanceof HTMLInputElement ? document.activeElement.selectionEnd : null;
 
-  root.innerHTML = state.mode === 'board' ? renderBoard() : renderTaskView();
+  root.innerHTML =
+    state.mode === 'board'
+      ? renderBoard()
+      : state.mode === 'swarm'
+        ? renderSwarmView()
+        : renderTaskView();
 
   if (focusId === 'ag-search' || focusId === 'ag-models-search' || focusId === 'ag-board-search') {
     const inp = document.getElementById(focusId) as HTMLInputElement | null;
@@ -1970,8 +2070,99 @@ async function loadSelectedBoard(): Promise<void> {
   }
 }
 
+function openTaskDetail(taskId: string, run: RunSummary | undefined, fromSwarm: boolean): void {
+  state.mode = 'task';
+  state.enteredFromBoard = !fromSwarm;
+  state.enteredFromSwarm = fromSwarm;
+  state.collapsed = false;
+  state.promptOpen = false;
+  state.expandedThoughtIds.clear();
+  state.thoughtCollapsedIds.clear();
+  state.traceFilter = 'all';
+  state.traceShowAll = false;
+  state.changedFilesOpen = true;
+  state.expandedChangedPaths.clear();
+  state.expandedExploreGroups.clear();
+  state.expandedThoughtGroups.clear();
+  state.expandedEditGroups.clear();
+  state.diffsByPath.clear();
+  state.diffPathErrors.clear();
+  state.loadingPaths.clear();
+  state.activeTaskId = taskId;
+  state.run = run;
+  state.events = [];
+  state.lastSeq = -1;
+  state.confirmKind = '';
+  state.expandedIds.clear();
+  render();
+  void loadTimeline(taskId, true);
+}
+
 let boardLoadingInFlight = false;
 let lastBoardSignature = '';
+let swarmLoadingInFlight = false;
+let lastSwarmSignature = '';
+
+function computeSwarmSignature(): string {
+  return JSON.stringify([
+    state.swarmCleared,
+    state.swarmPlan?.title ?? '',
+    state.swarmPlan?.updatedAt ?? '',
+    state.swarmPlan?.threads?.length ?? 0,
+    state.swarmRuns.map((r) => [
+      r.taskId,
+      r.status,
+      r.durationMs,
+      r.usage?.totalTokens ?? 0,
+      r.changedFiles?.length ?? 0,
+      r.summary ?? '',
+      r.pendingApproval?.requestId ?? '',
+      r.pendingQuestion?.requestId ?? '',
+      r.pendingAssistance?.blocker ?? '',
+    ]),
+    state.notice ?? '',
+  ]);
+}
+
+async function loadSwarmRuns(silent = false): Promise<void> {
+  if (swarmLoadingInFlight) return;
+  swarmLoadingInFlight = true;
+  if (!silent) state.busy = true;
+  const wasLoading = state.loading;
+  try {
+    const res = await bridge.callTool<{
+      rev?: number;
+      conversationWidth?: string;
+      runs?: RunSummary[];
+      scopedRuns?: RunSummary[];
+      plan?: SwarmPlanSummary | null;
+    }>('dsh_app_list_runs', {
+      ...(state.swarmRootConvId ? { rootConversationId: state.swarmRootConvId } : {}),
+      ...(state.swarmPlan?.boardId ? { boardId: state.swarmPlan.boardId } : {}),
+      limit: 100,
+    });
+    if (typeof res.rev === 'number' && res.rev > state.rev) state.rev = res.rev;
+    applyConversationWidth(res.conversationWidth);
+    if (Array.isArray(res.scopedRuns)) state.swarmRuns = res.scopedRuns;
+    else if (Array.isArray(res.runs) && !state.swarmRootConvId) state.swarmRuns = res.runs;
+    if (res.plan) {
+      state.swarmPlan = res.plan;
+      state.swarmCleared = false;
+    }
+    state.notice = undefined;
+  } catch (err) {
+    state.notice = err instanceof Error ? err.message : String(err);
+  } finally {
+    swarmLoadingInFlight = false;
+    state.loading = false;
+    if (!silent) state.busy = false;
+    const sig = computeSwarmSignature();
+    if (!silent || wasLoading || sig !== lastSwarmSignature) {
+      lastSwarmSignature = sig;
+      render();
+    }
+  }
+}
 
 function computeBoardSignature(): string {
   return JSON.stringify([
@@ -2557,34 +2748,37 @@ root.addEventListener('click', (e) => {
         }
         break;
       }
-      state.mode = 'task';
-      state.enteredFromBoard = true;
-      state.collapsed = false;
-      state.promptOpen = false;
-      state.expandedThoughtIds.clear();
-      state.thoughtCollapsedIds.clear();
-      state.traceFilter = 'all';
-      state.traceShowAll = false;
-      state.changedFilesOpen = true;
-      state.expandedChangedPaths.clear();
-      state.expandedExploreGroups.clear();
-      state.expandedThoughtGroups.clear();
-      state.expandedEditGroups.clear();
-      state.diffsByPath.clear();
-      state.diffPathErrors.clear();
-      state.loadingPaths.clear();
-      state.activeTaskId = taskId;
-      state.run = state.runsList.find((r) => r.taskId === taskId);
-      state.events = [];
-      state.lastSeq = -1;
-      state.confirmKind = '';
-      state.expandedIds.clear();
-      render();
-      void loadTimeline(taskId, true);
+      openTaskDetail(taskId, state.runsList.find((r) => r.taskId === taskId), false);
       break;
     }
+    case 'open-swarm-run': {
+      const taskId = target.dataset.taskId;
+      if (!taskId) break;
+      state.swarmInspectTaskId = taskId;
+      openTaskDetail(taskId, state.swarmRuns.find((r) => r.taskId === taskId), true);
+      break;
+    }
+    case 'back-swarm':
+      state.mode = 'swarm';
+      state.enteredFromSwarm = false;
+      state.confirmKind = '';
+      render();
+      void loadSwarmRuns(true).then(() => {
+        if (!isTerminalSwarmCard()) void runEventWaitLoop();
+      });
+      break;
+    case 'refresh-swarm':
+      void loadSwarmRuns(false).then(() => {
+        if (!isTerminalSwarmCard()) void runEventWaitLoop();
+      });
+      break;
+    case 'toggle-swarm-show-all':
+      state.swarmShowAll = !state.swarmShowAll;
+      render();
+      break;
     case 'back-board':
       state.mode = 'board';
+      state.enteredFromSwarm = false;
       state.confirmKind = '';
       render();
       void loadBoard(state.cwdFilter || undefined);
@@ -2918,7 +3112,26 @@ let waitLoopActive = false;
 let waitErrorStreak = 0;
 
 function isTerminalInlineTask(): boolean {
-  return state.mode === 'task' && !state.enteredFromBoard && isTerminalTaskStatus(state.run?.status);
+  return (
+    state.mode === 'task' &&
+    !state.enteredFromBoard &&
+    !state.enteredFromSwarm &&
+    isTerminalTaskStatus(state.run?.status)
+  );
+}
+
+function isTerminalSwarmCard(): boolean {
+  if (state.swarmCleared) return true;
+  const waveRuns = selectSwarmCardRuns(state.swarmRuns, state.swarmPlan);
+  if (waveRuns.length > 0) {
+    return waveRuns.every((r) => isTerminalTaskStatus(r.status));
+  }
+  const updatedMs = state.swarmPlan?.updatedAt ? Date.parse(state.swarmPlan.updatedAt) : NaN;
+  return Number.isFinite(updatedMs) && Date.now() - updatedMs > 10 * 60 * 1000;
+}
+
+function isTerminalCurrentView(): boolean {
+  return isTerminalInlineTask() || (state.mode === 'swarm' && isTerminalSwarmCard());
 }
 
 async function runEventWaitLoop(): Promise<void> {
@@ -2926,7 +3139,7 @@ async function runEventWaitLoop(): Promise<void> {
   waitLoopActive = true;
   try {
     while (typeof document === 'undefined' || !document.hidden) {
-      if (isTerminalInlineTask()) break;
+      if (isTerminalCurrentView()) break;
       try {
         const res = await bridge.callWaitTool<{ changed?: boolean; rev?: number; scope?: string }>(
           'dsh_app_wait_change',
@@ -2942,6 +3155,9 @@ async function runEventWaitLoop(): Promise<void> {
           if (state.mode === 'task' && state.activeTaskId) {
             await loadTimeline(state.activeTaskId, false);
             if (isTerminalInlineTask()) break;
+          } else if (state.mode === 'swarm') {
+            await loadSwarmRuns(true);
+            if (isTerminalSwarmCard()) break;
           } else if (state.mode === 'board' && !state.confirmKind) {
             await loadBoard(state.cwdFilter || undefined, true);
           }
@@ -2969,9 +3185,11 @@ async function runEventWaitLoop(): Promise<void> {
 
 function wakeRefreshAndLoop(): void {
   if (typeof document !== 'undefined' && document.hidden) return;
-  if (isTerminalInlineTask()) return;
+  if (isTerminalCurrentView()) return;
   if (state.mode === 'task' && state.activeTaskId) {
     void loadTimeline(state.activeTaskId, false);
+  } else if (state.mode === 'swarm') {
+    void loadSwarmRuns(true);
   } else if (state.mode === 'board' && !state.confirmKind) {
     void loadBoard(state.cwdFilter || undefined, true);
   }
@@ -2995,6 +3213,7 @@ void bridge
       if (typeof args.taskId === 'string' && args.taskId) {
         state.mode = 'task';
         state.enteredFromBoard = false;
+        state.enteredFromSwarm = false;
         state.collapsed = true;
         state.traceShowAll = false;
         state.expandedThoughtGroups.clear();
@@ -3003,8 +3222,12 @@ void bridge
         state.lastSeq = -1;
         void loadTimeline(args.taskId, true);
       } else if (typeof args.prompt === 'string') {
+        const parentConvId =
+          typeof args.parentConversationId === 'string' ? args.parentConversationId.trim() : '';
+        const convId = typeof args.conversationId === 'string' ? args.conversationId.trim() : '';
         state.mode = 'task';
         state.enteredFromBoard = false;
+        state.enteredFromSwarm = false;
         state.collapsed = true;
         state.run = {
           taskId: 'pending',
@@ -3012,9 +3235,38 @@ void bridge
           cwd: typeof args.cwd === 'string' ? args.cwd : '',
           memberName: typeof args.name === 'string' ? args.name : undefined,
           role: typeof args.role === 'string' ? args.role : undefined,
+          agyConversationId: convId || undefined,
+          parentConversationId: parentConvId || undefined,
+          lineageRole: parentConvId && parentConvId !== convId ? 'subagent' : undefined,
           status: 'RUNNING',
           durationMs: 0,
         };
+        state.loading = false;
+        render();
+      } else if (args.goal || args.title || args.threads || args.clear) {
+        state.mode = 'swarm';
+        state.enteredFromBoard = false;
+        state.enteredFromSwarm = false;
+        state.swarmCleared = Boolean(args.clear);
+        if (!args.clear) {
+          const goalObj =
+            args.goal && typeof args.goal === 'object'
+              ? (args.goal as { title?: string; line?: string })
+              : undefined;
+          state.swarmPlan = {
+            title:
+              typeof args.title === 'string' && args.title.trim()
+                ? args.title.trim()
+                : goalObj?.title || 'Swarm Nodes',
+            ...(goalObj?.title ? { goal: { title: goalObj.title, line: goalObj.line } } : {}),
+            ...(Array.isArray(args.threads)
+              ? { threads: args.threads as SwarmPlanSummary['threads'] }
+              : {}),
+            ...(typeof args.boardId === 'string' ? { boardId: args.boardId } : {}),
+          };
+        } else {
+          state.swarmPlan = null;
+        }
         state.loading = false;
         render();
       }
@@ -3026,6 +3278,9 @@ void bridge
         conversationWidth?: string;
         taskId?: string;
         cwdFilter?: string | null;
+        rootConversationId?: string;
+        plan?: SwarmPlanSummary | null;
+        cleared?: boolean;
         runs?: RunSummary[];
         projects?: ProjectGroupSummary[];
         sessions?: SessionGroupSummary[];
@@ -3046,9 +3301,28 @@ void bridge
         void loadSessionModels(false);
         void loadBoard(sc.cwdFilter ?? undefined, true);
         void runEventWaitLoop();
+      } else if (sc.view === 'swarm') {
+        state.mode = 'swarm';
+        state.enteredFromBoard = false;
+        state.enteredFromSwarm = false;
+        state.swarmShowAll = false;
+        state.swarmRootConvId = sc.rootConversationId || '';
+        state.swarmPlan = sc.plan ?? null;
+        state.swarmCleared = Boolean(sc.cleared);
+        state.swarmRuns = Array.isArray(sc.runs) ? sc.runs : [];
+        state.loading = false;
+        lastSwarmSignature = computeSwarmSignature();
+        render();
+        if (!isTerminalSwarmCard()) {
+          if (state.swarmRootConvId && !Array.isArray(sc.runs)) {
+            void loadSwarmRuns(true);
+          }
+          void runEventWaitLoop();
+        }
       } else if (sc.taskId) {
         state.mode = 'task';
         state.enteredFromBoard = false;
+        state.enteredFromSwarm = false;
         if (state.activeTaskId !== sc.taskId) {
           state.collapsed = true;
           state.promptOpen = false;
@@ -3079,7 +3353,7 @@ void bridge
     if (state.mode === 'board') {
       void loadSessionModels(false);
       void loadBoard().then(() => runEventWaitLoop());
-    } else if (!isTerminalInlineTask()) {
+    } else if (!isTerminalCurrentView()) {
       void runEventWaitLoop();
     }
   })

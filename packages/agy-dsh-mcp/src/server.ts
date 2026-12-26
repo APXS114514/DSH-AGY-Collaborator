@@ -9,6 +9,7 @@ import {
   getCollabPaths,
   injectHtmlWidthAttr,
   listBoards,
+  loadSessionPlan,
   postBoardMessage,
   readAntigravityConversationWidth,
   readBoardMessages,
@@ -217,6 +218,8 @@ const PlanSwarmSchema = z.object({
 const AppListRunsSchema = z.object({
   cwd: z.string().optional(),
   limit: z.number().int().positive().max(200).optional(),
+  rootConversationId: z.string().optional(),
+  boardId: z.string().optional(),
 });
 
 const AppGetTimelineSchema = z.object({
@@ -378,7 +381,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
   const changeBus = getCollabChangeBus(options.collabHome);
 
   const server = new Server(
-    { name: 'agy-dsh-collab', version: '2.9.5' },
+    { name: 'agy-dsh-collab', version: '2.9.6' },
     { capabilities: { tools: {}, resources: {} } },
   );
 
@@ -531,7 +534,6 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
             maxWaitMs: { type: 'number' },
           },
         },
-        _meta: INLINE_META,
       },
       {
         name: 'dsh_send_message',
@@ -810,6 +812,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
             clear: { type: 'boolean', description: 'When true, delete the saved plan.json for this conversation.' },
           },
         },
+        _meta: INLINE_META,
       },
       {
         name: 'dsh_open_board',
@@ -830,6 +833,8 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
           properties: {
             cwd: { type: 'string' },
             limit: { type: 'number' },
+            rootConversationId: { type: 'string' },
+            boardId: { type: 'string' },
           },
         },
         _meta: APP_ONLY_META,
@@ -1242,6 +1247,8 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
           if (parsed.clear === true) {
             const cleared = clearSessionPlan(rootConvId, options.collabHome);
             changeBus.notify('runs');
+            const rev = changeBus.getRev();
+            const conversationWidth = readAntigravityConversationWidth();
             return {
               content: [
                 {
@@ -1252,6 +1259,9 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
                 },
               ],
               structuredContent: {
+                view: 'swarm',
+                rev,
+                conversationWidth,
                 rootConversationId: rootConvId,
                 cleared,
                 plan: null,
@@ -1277,6 +1287,11 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
             options.collabHome,
           );
           changeBus.notify('runs');
+          const rev = changeBus.getRev();
+          const conversationWidth = readAntigravityConversationWidth();
+          const resolvedRuns = conversationResolver.resolveRuns(taskManager.listRuns({ limit: 120 }), {
+            scopeConversationId: rootConvId,
+          });
           return {
             content: [
               {
@@ -1285,10 +1300,14 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
               },
             ],
             structuredContent: {
+              view: 'swarm',
+              rev,
+              conversationWidth,
               rootConversationId: rootConvId,
               plan,
               planPath,
               openBoard,
+              runs: resolvedRuns.scopedRuns,
             },
           };
         }
@@ -1346,38 +1365,55 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
         case 'dsh_app_list_runs': {
           const parsed = AppListRunsSchema.parse(rawArgs);
           const rawRuns = taskManager.listRuns(parsed);
-          const resolved = conversationResolver.resolveRuns(rawRuns);
+          const resolved = conversationResolver.resolveRuns(
+            rawRuns,
+            parsed.rootConversationId ? { scopeConversationId: parsed.rootConversationId } : {},
+          );
           const boards = resolveBoardsWithOptionalCwd(parsed.cwd, resolved.runs, resolved);
           const rev = changeBus.getRev();
           const conversationWidth = readAntigravityConversationWidth();
+          const extra: Record<string, unknown> = {};
+          if (parsed.rootConversationId) {
+            const seen = new Set<string>();
+            const scopedRuns: typeof resolved.runs = [];
+            for (const r of resolved.scopedRuns) {
+              if (!seen.has(r.taskId)) {
+                seen.add(r.taskId);
+                scopedRuns.push(r);
+              }
+            }
+            if (parsed.boardId) {
+              for (const r of resolved.runs) {
+                if (r.boardId === parsed.boardId && !seen.has(r.taskId)) {
+                  seen.add(r.taskId);
+                  scopedRuns.push(r);
+                }
+              }
+            }
+            extra.scopedRuns = scopedRuns;
+            extra.plan = loadSessionPlan(parsed.rootConversationId, options.collabHome);
+          }
+          const payload = {
+            rev,
+            conversationWidth,
+            runs: resolved.runs,
+            projects: resolved.projects,
+            sessions: resolved.sessions,
+            boards,
+            ...extra,
+          };
           return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  rev,
-                  conversationWidth,
-                  runs: resolved.runs,
-                  projects: resolved.projects,
-                  sessions: resolved.sessions,
-                  boards,
-                }),
-              },
-            ],
-            structuredContent: {
-              rev,
-              conversationWidth,
-              runs: resolved.runs,
-              projects: resolved.projects,
-              sessions: resolved.sessions,
-              boards,
-            },
+            content: [{ type: 'text', text: JSON.stringify(payload) }],
+            structuredContent: payload,
           };
         }
         case 'dsh_app_get_timeline': {
           const parsed = AppGetTimelineSchema.parse(rawArgs);
+          const timeline = taskManager.getTimeline(parsed.taskId, parsed.afterSeq);
+          const resolvedRun = conversationResolver.resolveRuns([timeline.run]).runs[0] ?? timeline.run;
           const data = {
-            ...taskManager.getTimeline(parsed.taskId, parsed.afterSeq),
+            run: resolvedRun,
+            events: timeline.events,
             rev: changeBus.getRev(),
             conversationWidth: readAntigravityConversationWidth(),
           };

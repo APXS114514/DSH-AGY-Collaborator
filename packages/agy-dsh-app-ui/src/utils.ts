@@ -1159,4 +1159,127 @@ export function formatCompactTokens(
   return opts?.unit === false ? text : `${text} tok`;
 }
 
+export interface SwarmPlanSummary {
+  title: string;
+  goal?: { title: string; line?: string };
+  tasks?: Record<string, string>;
+  threads?: Array<{ id: string; title: string; goal?: string; tasks?: string[] }>;
+  boardId?: string;
+  supervisorName?: string;
+  updatedAt?: string;
+}
+
+function swarmStatusPriority(status: string | undefined): number {
+  const s = String(status ?? '').toUpperCase();
+  if (s === 'WAITING_APPROVAL' || s === 'WAITING_QUESTION' || s === 'NEEDS_ASSISTANCE') return 0;
+  if (s === 'RUNNING') return 1;
+  if (s === 'FAILED' || s === 'INTERRUPTED') return 2;
+  return 3;
+}
+
+export function selectSwarmCardRuns(
+  runs: RunSummary[],
+  plan?: SwarmPlanSummary | null,
+): RunSummary[] {
+  const planMs = plan?.updatedAt ? Date.parse(plan.updatedAt) : NaN;
+  const scoped = plan
+    ? runs.filter((r) => {
+        if (isActiveStatus(r.status)) return true;
+        if (plan.boardId && r.boardId === plan.boardId) return true;
+        if (Number.isFinite(planMs) && r.createdAt) {
+          const createdMs = Date.parse(r.createdAt);
+          if (Number.isFinite(createdMs) && createdMs >= planMs - 120_000) return true;
+        }
+        return false;
+      })
+    : runs;
+
+  const byMember = new Map<string, { run: RunSummary; idx: number }>();
+  scoped.forEach((run, idx) => {
+    const key = (run.memberName || run.role || run.taskId).trim().toLowerCase();
+    const prev = byMember.get(key);
+    if (!prev) {
+      byMember.set(key, { run, idx });
+      return;
+    }
+    const prevActive = isActiveStatus(prev.run.status);
+    const nextActive = isActiveStatus(run.status);
+    if (nextActive && !prevActive) {
+      byMember.set(key, { run, idx });
+      return;
+    }
+    if (nextActive === prevActive) {
+      const prevMs = prev.run.createdAt ? Date.parse(prev.run.createdAt) : NaN;
+      const nextMs = run.createdAt ? Date.parse(run.createdAt) : NaN;
+      if (Number.isFinite(nextMs) && Number.isFinite(prevMs)) {
+        if (nextMs >= prevMs) byMember.set(key, { run, idx });
+      } else {
+        byMember.set(key, { run, idx });
+      }
+    }
+  });
+
+  return [...byMember.values()]
+    .sort((a, b) => {
+      const pa = swarmStatusPriority(a.run.status);
+      const pb = swarmStatusPriority(b.run.status);
+      if (pa !== pb) return pa - pb;
+      const ta = a.run.createdAt ? Date.parse(a.run.createdAt) : NaN;
+      const tb = b.run.createdAt ? Date.parse(b.run.createdAt) : NaN;
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.run);
+}
+
+export function formatSwarmNodeSubtitle(run: RunSummary): {
+  primary: string;
+  tokensText: string;
+  ctaKind: 'approval' | 'question' | 'help' | 'running' | 'failed' | 'done';
+} {
+  const s = String(run.status ?? '').toUpperCase();
+  const tokensText = formatCompactTokens(run.usage?.totalTokens, { omitZero: true });
+  const clip = (text: string): string => {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    return clean.length > 72 ? `${clean.slice(0, 71).trimEnd()}…` : clean;
+  };
+  if (s === 'WAITING_APPROVAL') {
+    return {
+      primary: `Waiting approval · ${run.pendingApproval?.toolName || 'tool'}`,
+      tokensText,
+      ctaKind: 'approval',
+    };
+  }
+  if (s === 'WAITING_QUESTION') {
+    return { primary: 'Waiting for answer', tokensText, ctaKind: 'question' };
+  }
+  if (s === 'NEEDS_ASSISTANCE') {
+    return {
+      primary: clip(cleanPreviewText(run.pendingAssistance?.blocker) || 'Needs assistance'),
+      tokensText,
+      ctaKind: 'help',
+    };
+  }
+  if (s === 'FAILED') {
+    return {
+      primary: clip(cleanPreviewText(run.error || run.summary) || cleanRunTitle(run) || 'Failed'),
+      tokensText,
+      ctaKind: 'failed',
+    };
+  }
+  const ctaKind: 'running' | 'done' = s === 'RUNNING' ? 'running' : 'done';
+  let primary = '';
+  if (run.changedFiles && run.changedFiles.length > 0) {
+    const first = formatFilePathParts(run.changedFiles[0]!.path, run.cwd).baseName;
+    primary =
+      run.changedFiles.length > 1 ? `${first} +${run.changedFiles.length - 1} files` : first;
+  } else if (run.summary) {
+    primary = clip(cleanPreviewText(run.summary));
+  }
+  if (!primary) {
+    primary = clip(cleanRunTitle(run) || (ctaKind === 'running' ? 'Working…' : 'Completed'));
+  }
+  return { primary, tokensText, ctaKind };
+}
+
 export { classifyMdLink, renderLatexToMathMl, renderMarkdownProse, type ClassifiedMdLink } from './markdown';

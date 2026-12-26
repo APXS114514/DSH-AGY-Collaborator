@@ -1025,4 +1025,122 @@ describe('DshSonarLogic (pure module)', () => {
       cacheKey: 'board-tab\0ops',
     });
   });
+
+  it('floats the inspector overlay inside Sonar and Lineage stages with event isolation and taller styling', () => {
+    const js = fs.readFileSync(appJsPath, 'utf8');
+    // Inspector sits inside .sonar-stage and .lineage-stage before ${legend}
+    const sonarFn = js.slice(js.indexOf('function renderSonarGraph('), js.indexOf('function renderClusterGraph('));
+    expect(sonarFn.indexOf('sonar-inspector-slot')).toBeGreaterThan(-1);
+    expect(sonarFn.indexOf('sonar-inspector-slot')).toBeLessThan(sonarFn.lastIndexOf('${legend}'));
+    expect(sonarFn).toContain('preserveAspectRatio="xMidYMid meet"');
+    expect(sonarFn).toContain("inspector ? ' has-inspector' : ''");
+
+    const lineageFn = js.slice(js.indexOf('function renderLineageGraph('), js.indexOf('function renderBoardFlowGraph('));
+    expect(lineageFn.indexOf('sonar-inspector-slot')).toBeGreaterThan(-1);
+    expect(lineageFn.indexOf('sonar-inspector-slot')).toBeLessThan(lineageFn.lastIndexOf('</div>${legend}'));
+    expect(lineageFn).toContain('preserveAspectRatio="xMidYMid meet"');
+    expect(lineageFn).toContain("bossInspectorHtml ? ' has-inspector' : ''");
+
+    // Event handlers isolate wheel/pointer/dblclick on floating inspector
+    const guardMatches = js.match(/e\.target\.closest\?\.\('\.sonar-inspector-slot'\)\) return;/g) || [];
+    expect(guardMatches.length).toBeGreaterThanOrEqual(5);
+    expect(js).toContain('Math.max(vbWidth / (rect.width || 1), vbHeight / (rect.height || 1))');
+
+    // Styles position inspector absolutely inside .graph-canvas-stage with definite height, drag handle, blur & single scroll container
+    const css = fs.readFileSync(path.join(pluginRoot, 'sidecars', 'dsh_board', 'styles.css'), 'utf8');
+    expect(css).toContain('.graph-canvas-stage .sonar-inspector-slot');
+    expect(css).toContain('inset: 12px;');
+    expect(css).toContain('max-height: min(var(--insp-max-h, 248px), 54%);');
+    expect(css).toContain('overscroll-behavior: contain;');
+    expect(css).toContain('.graph-canvas-stage .sonar-insp-scroll .sonar-insp-body');
+    expect(css).toContain('backdrop-filter: blur(12px);');
+    expect(css).toContain('height: clamp(480px, 68vh, 680px);');
+    expect(css).not.toContain('padding-bottom: 140px;');
+    expect(js).toContain('data-insp-resize');
+    expect(js).toContain('clampInspectorHeight');
+  });
+
+  it('computeLineageSwimlaneLayout switches to 2-column bilateral (5-10 pods) and 3-column horizontal (11+ pods) with zero overlap', () => {
+    const assertNoLaneOverlap = (lanes: Array<Record<string, any>>) => {
+      for (let i = 0; i < lanes.length; i += 1) {
+        for (let j = i + 1; j < lanes.length; j += 1) {
+          const a = lanes[i];
+          const b = lanes[j];
+          const overlapX = a.x < b.x + b.w && b.x < a.x + a.w;
+          const overlapY = a.y < b.y + b.h && b.y < a.y + a.h;
+          expect(overlapX && overlapY).toBe(false);
+        }
+      }
+    };
+
+    // 6 pods -> 2 bilateral columns
+    const sixPods = Array.from({ length: 6 }, (_, i) =>
+      makePod(`p2-${i}`, {
+        title: `Pod ${i}`,
+        runs: [
+          makeRun({
+            taskId: `r2-${i}-a`,
+            memberName: `worker-${i}-a`,
+            status: i === 0 ? 'RUNNING' : 'COMPLETED',
+          }),
+          makeRun({
+            taskId: `r2-${i}-b`,
+            memberName: `worker-${i}-b`,
+            status: 'COMPLETED',
+          }),
+        ],
+      }),
+    );
+    const twoCol = logic.computeLineageSwimlaneLayout(sixPods, {}) as Record<string, any>;
+    expect(twoCol.columns).toBe(2);
+    expect(twoCol.width).toBe(1156);
+    expect(twoCol.boss.x).toBe(578);
+    expect(twoCol.lanes.filter((l: any) => l.side === 'left').length).toBeGreaterThan(0);
+    expect(twoCol.lanes.filter((l: any) => l.side === 'right').length).toBeGreaterThan(0);
+    assertNoLaneOverlap(twoCol.lanes);
+    for (const lane of twoCol.lanes) {
+      if (lane.side === 'left') expect(lane.bossCurve.sx).toBeLessThan(twoCol.boss.x);
+      else expect(lane.bossCurve.sx).toBeGreaterThan(twoCol.boss.x);
+    }
+
+    // 13 pods -> 3 horizontal columns, top-center Boss, widescreen compact geometry
+    const thirteenPods = Array.from({ length: 13 }, (_, i) =>
+      makePod(`p3-${i}`, {
+        title: `Lane ${i}`,
+        runs: Array.from({ length: i < 2 ? 4 : i < 7 ? 2 : 1 }, (_, k) =>
+          makeRun({
+            taskId: `r3-${i}-${k}`,
+            memberName: `w-${i}-${k}`,
+            status: 'COMPLETED',
+          }),
+        ),
+      }),
+    );
+    const threeCol = logic.computeLineageSwimlaneLayout(thirteenPods, {}) as Record<string, any>;
+    expect(threeCol.columns).toBe(3);
+    expect(threeCol.width).toBe(1468);
+    expect(threeCol.boss.x).toBe(734);
+    expect(threeCol.width).toBeGreaterThan(threeCol.height);
+    expect(threeCol.height).toBeLessThan(900);
+    const uniqueColXs = new Set(threeCol.lanes.map((l: any) => l.x));
+    expect(uniqueColXs.size).toBe(3);
+    assertNoLaneOverlap(threeCol.lanes);
+  });
+
+  it('clampInspectorHeight clamps default ~4-row height, minimum height, and half-stage cap across stage sizes', () => {
+    // Small stage (360px): halfMax = 248, cap = min(248, 360 - 64 = 296) = 248
+    expect(logic.clampInspectorHeight(0, 360)).toBe(248);
+    expect(logic.clampInspectorHeight(40, 360)).toBe(116);
+    expect(logic.clampInspectorHeight(500, 360)).toBe(248);
+
+    // Normal stage (560px): halfMax = round(560 * 0.54) = 302, cap = 302
+    expect(logic.clampInspectorHeight(0, 560)).toBe(248);
+    expect(logic.clampInspectorHeight(200, 560)).toBe(200);
+    expect(logic.clampInspectorHeight(9999, 560)).toBe(302);
+
+    // Tall stage (680px): halfMax = round(680 * 0.54) = 367, cap = 367
+    expect(logic.clampInspectorHeight(350, 680)).toBe(350);
+    expect(logic.clampInspectorHeight(9999, 680)).toBe(367);
+    expect(logic.clampInspectorHeight(10, 680)).toBe(116);
+  });
 });

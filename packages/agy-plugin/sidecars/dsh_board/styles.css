@@ -2050,6 +2050,11 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
 /* Sonar Pod radar (deep-sea sonar whale pod graph) */
 .sonar-stage {
   position: relative;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  height: clamp(500px, 70vh, 680px);
+  min-height: 440px;
   overflow: hidden;
   border-radius: 14px;
   border: 1px solid var(--sw-line);
@@ -2146,8 +2151,9 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
 .sonar-stage.is-panning .sonar-pod,
 .sonar-stage.is-panning .sonar-boss { cursor: grabbing; }
 .sonar-svg {
-  display: block; width: 100%; max-width: 680px; height: auto;
-  aspect-ratio: 1 / 1; margin: 0 auto; overflow: visible;
+  display: block; width: 100%; max-width: none; height: 100%;
+  min-height: 0; flex: 1 1 auto;
+  margin: 0; overflow: visible;
 }
 .sonar-band { pointer-events: none; }
 .sonar-crosshair {
@@ -2339,7 +2345,7 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
 .sonar-zoom-fit { padding: 0 8px; font-size: 11px; font-weight: 600; }
 .sonar-zoom-btn:hover, .sonar-zoom-pct:hover { background: var(--sw-hover); color: var(--sw-fg); }
 .sonar-wave-hint {
-  position: absolute; left: 10px; bottom: 10px; z-index: 2;
+  position: absolute; left: 10px; top: 10px; z-index: 2;
   height: 24px; padding: 0 10px; border-radius: 999px;
   border: 1px solid var(--sw-line);
   background: color-mix(in srgb, var(--sw-card, #ffffff) 78%, transparent);
@@ -2374,10 +2380,15 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
 /* Redesigned Lineage Swimlane view */
 .lineage-stage {
   position: relative;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  height: clamp(480px, 68vh, 680px);
+  min-height: 440px;
   overflow: hidden;
   border-radius: 14px;
   border: 1px solid var(--sw-line);
-  padding: 6px 4px;
+  padding: 0;
   --ln-bg-a: #f8fbfe;
   --ln-bg-b: #edf4fa;
   --ln-bg-c: #e4edf6;
@@ -2426,9 +2437,9 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
 .lineage-svg {
   display: block;
   width: 100%;
-  max-width: 720px;
-  height: auto;
-  margin: 0 auto;
+  max-width: none;
+  height: 100%;
+  margin: 0;
   overflow: visible;
 }
 .ln-curve { fill: none; stroke-linecap: round; stroke-width: 1.5; }
@@ -2812,6 +2823,19 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
 .bo-legend-dot.is-help { fill: var(--bo-help, #9333ea); }
 .bo-legend-dot.is-done { fill: var(--bo-done, #10b981); }
 .sonar-inspector-slot:empty { display: none; }
+.graph-canvas-stage .sonar-inspector-slot {
+  position: absolute;
+  inset: 12px;
+  z-index: 4;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+@keyframes inspectorFloatIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .sonar-inspector {
   border-radius: 14px;
   border: 1px solid var(--sw-card-border, var(--sw-line));
@@ -2819,7 +2843,56 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
   padding: 12px 14px;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
 }
+.graph-canvas-stage .sonar-inspector {
+  pointer-events: auto;
+  cursor: default;
+  user-select: text;
+  display: flex;
+  flex-direction: column;
+  max-height: min(var(--insp-max-h, 248px), 54%);
+  overflow: hidden;
+  border-radius: 14px;
+  padding: 8px 14px 10px;
+  background: rgba(255, 255, 255, 0.93);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(15, 23, 42, 0.10);
+  box-shadow: 0 8px 28px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.06);
+  animation: inspectorFloatIn 0.16s ease-out;
+}
+.graph-canvas-stage .sonar-inspector.is-resizing { transition: none; user-select: none; }
+.sonar-insp-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 18px;
+  margin: -8px -14px 4px;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+.sonar-insp-handle span {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sw-fg) 20%, transparent);
+  transition: width 0.12s ease, background-color 0.12s ease;
+}
+.sonar-insp-handle:hover span,
+.sonar-inspector.is-resizing .sonar-insp-handle span {
+  width: 48px;
+  background: color-mix(in srgb, var(--sonar-active, #0ea5c6) 72%, var(--sw-fg) 28%);
+}
+:root[data-theme="dark"] .graph-canvas-stage .sonar-inspector {
+  background: rgba(15, 25, 42, 0.91);
+  border-color: rgba(148, 197, 255, 0.18);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.48);
+}
 .sonar-insp-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px; }
+.graph-canvas-stage .sonar-insp-head {
+  flex: none; padding-bottom: 8px; margin-bottom: 6px; border-bottom: 1px solid var(--sw-line);
+}
 .sonar-insp-head-main { flex: 1 1 auto; min-width: 0; }
 .sonar-insp-title {
   font-size: var(--text-sm); font-weight: 700; color: var(--sw-fg);
@@ -2831,7 +2904,17 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
 }
 .sonar-insp-expand { flex: none; }
 .sonar-insp-close { flex: none; font-size: 18px; line-height: 1; }
+.sonar-insp-scroll {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 2px;
+}
 .sonar-insp-body { display: flex; flex-direction: column; gap: 2px; }
+.graph-canvas-stage .sonar-insp-body {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+}
+.graph-canvas-stage .sonar-insp-scroll .sonar-insp-body {
+  flex: 0 0 auto; overflow-y: visible;
+}
 .sonar-insp-row {
   display: flex; align-items: center; gap: 10px;
   width: 100%; padding: 7px 8px; border: 0; border-radius: 10px;
@@ -2855,6 +2938,7 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
   gap: 2px; font-size: 11px; color: var(--sw-fg-muted);
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
+.sonar-insp-dur { color: var(--sw-fg-2); font-weight: 500; }
 .sonar-insp-tok { font-family: var(--sw-mono); font-size: 10px; color: var(--sw-fg-muted); }
 .sonar-insp-group { padding-top: 8px; margin-top: 6px; border-top: 1px solid var(--sw-line); }
 .sonar-insp-group:first-child { padding-top: 0; margin-top: 0; border-top: 0; }
@@ -3073,6 +3157,8 @@ button.ov-worker-chip:hover, .ov-th-task-row:hover .ov-worker-chip {
   .mem-top-right { font-size: 10.5px; }
   .token-legend { gap: 3px 8px; }
   .jump-latest { right: 12px; bottom: 12px; }
+  .sonar-stage, .lineage-stage { height: 420px; min-height: 420px; }
+  .graph-canvas-stage .sonar-inspector-slot { inset: 8px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

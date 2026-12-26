@@ -19,6 +19,7 @@ import {
   formatFilePathParts,
   formatInlineCollapsedSummary,
   formatStatusLabel,
+  formatSwarmNodeSubtitle,
   isGlobReadEvent,
   isRedundantPermissionEvent,
   isTerminalTaskStatus,
@@ -29,8 +30,10 @@ import {
   renderMarkdownProse,
   resolveBoardHierarchyMeta,
   resolveWorkspaceFilePath,
+  selectSwarmCardRuns,
   summarizeExploreGroup,
   toFileUri,
+  type RunSummary,
   type TimelineEventItem,
 } from '../src/utils';
 import { renderAntigravityFileIconHtml, resolveFileIconKey } from '../src/file-icons';
@@ -130,6 +133,10 @@ describe('@agy-dsh-collab/app-ui', () => {
     expect(html).toContain('open-board');
     expect(html).toContain('back-board-list');
     expect(html).toContain('ag-board-breadcrumb');
+    expect(html).toContain('ag-swarm-card');
+    expect(html).toContain('ag-swarm-row');
+    expect(html).toContain('open-swarm-run');
+    expect(html).toContain('back-swarm');
     expect(html).not.toContain('ag-model-popover');
   });
 
@@ -1078,6 +1085,160 @@ describe('@agy-dsh-collab/app-ui', () => {
       model: 'm2',
       modelKey: 'p-b/m2',
       reasoningEffort: 'max',
+    });
+  });
+
+  it('scopes, deduplicates, and prioritizes swarm card runs', () => {
+    const mk = (partial: Partial<RunSummary> & { taskId: string; status: RunSummary['status'] }): RunSummary => ({
+      title: partial.taskId,
+      cwd: 'D:\\Work\\demo-app',
+      durationMs: 1000,
+      ...partial,
+    });
+    const plan = {
+      title: 'Checkout Swarm',
+      boardId: 'checkout-swarm',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+    };
+    const runs: RunSummary[] = [
+      // Old unrelated completed run before plan window -> excluded
+      mk({
+        taskId: 't-old',
+        memberName: 'old-worker',
+        status: 'COMPLETED',
+        createdAt: '2026-12-26T08:00:00.000Z',
+      }),
+      // Earlier failed retry for eng-api, superseded by active running run
+      mk({
+        taskId: 't-eng-1',
+        memberName: 'eng-api',
+        status: 'FAILED',
+        boardId: 'checkout-swarm',
+        createdAt: '2026-12-26T10:00:10.000Z',
+      }),
+      mk({
+        taskId: 't-qa',
+        memberName: 'qa-tests',
+        status: 'COMPLETED',
+        createdAt: '2026-12-26T10:01:00.000Z',
+      }),
+      mk({
+        taskId: 't-eng-2',
+        memberName: 'eng-api',
+        status: 'RUNNING',
+        boardId: 'checkout-swarm',
+        createdAt: '2026-12-26T10:02:00.000Z',
+      }),
+      mk({
+        taskId: 't-design',
+        memberName: 'design-ui',
+        status: 'WAITING_APPROVAL',
+        createdAt: '2026-12-26T10:00:30.000Z',
+      }),
+      mk({
+        taskId: 't-failed',
+        memberName: 'sec-audit',
+        status: 'FAILED',
+        createdAt: '2026-12-26T09:59:00.000Z',
+      }),
+      // Active run even with old timestamp -> retained
+      mk({
+        taskId: 't-help',
+        memberName: 'docs-guide',
+        status: 'NEEDS_ASSISTANCE',
+        createdAt: '2026-12-26T07:00:00.000Z',
+      }),
+    ];
+
+    const picked = selectSwarmCardRuns(runs, plan);
+    expect(picked.map((r) => r.taskId)).toEqual([
+      't-help',
+      't-design',
+      't-eng-2',
+      't-failed',
+      't-qa',
+    ]);
+  });
+
+  it('formats swarm node subtitles and CTA kinds accurately', () => {
+    const mk = (partial: Partial<RunSummary> & { taskId: string; status: RunSummary['status'] }): RunSummary => ({
+      title: 'Fix UI bug',
+      cwd: 'D:\\Work\\demo-app',
+      durationMs: 1000,
+      ...partial,
+    });
+    expect(
+      formatSwarmNodeSubtitle(
+        mk({
+          taskId: 't1',
+          status: 'WAITING_APPROVAL',
+          pendingApproval: { requestId: 'r1', toolName: 'bash' },
+          usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, reasoningTokens: 0, totalTokens: 2_100_000 },
+        }),
+      ),
+    ).toEqual({
+      primary: 'Waiting approval · bash',
+      tokensText: '2.1M tok',
+      ctaKind: 'approval',
+    });
+
+    expect(
+      formatSwarmNodeSubtitle(
+        mk({
+          taskId: 't2',
+          status: 'WAITING_QUESTION',
+        }),
+      ),
+    ).toEqual({
+      primary: 'Waiting for answer',
+      tokensText: '',
+      ctaKind: 'question',
+    });
+
+    expect(
+      formatSwarmNodeSubtitle(
+        mk({
+          taskId: 't3',
+          status: 'NEEDS_ASSISTANCE',
+          pendingAssistance: { blocker: 'Blocked on **ACL** check', tried: 'x', need: 'y' },
+        }),
+      ),
+    ).toEqual({
+      primary: 'Blocked on ACL check',
+      tokensText: '',
+      ctaKind: 'help',
+    });
+
+    expect(
+      formatSwarmNodeSubtitle(
+        mk({
+          taskId: 't4',
+          status: 'COMPLETED',
+          changedFiles: [
+            { path: 'D:\\Work\\demo-app\\src\\CheckoutModal.tsx', status: 'modified', additions: 10, deletions: 2 },
+            { path: 'D:\\Work\\demo-app\\src\\styles.css', status: 'modified', additions: 4, deletions: 1 },
+          ],
+          usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, reasoningTokens: 0, totalTokens: 3_400_000 },
+        }),
+      ),
+    ).toEqual({
+      primary: 'CheckoutModal.tsx +1 files',
+      tokensText: '3.4M tok',
+      ctaKind: 'done',
+    });
+
+    expect(
+      formatSwarmNodeSubtitle(
+        mk({
+          taskId: 't5',
+          status: 'RUNNING',
+          summary: '## Running `vitest` suite now',
+        }),
+      ),
+    ).toEqual({
+      primary: 'Running vitest suite now',
+      tokensText: '',
+      ctaKind: 'running',
     });
   });
 });
