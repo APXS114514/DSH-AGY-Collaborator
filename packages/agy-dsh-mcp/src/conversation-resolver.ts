@@ -166,11 +166,16 @@ function normalizeFolderUri(folderUri: string): string {
       fsPath = raw;
     }
   }
+  fsPath = fsPath.replace(/^\/+([a-zA-Z]:[\\/])/, '$1');
   return fsPath.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
 }
 
 function normalizeFsPath(p: string): string {
-  return path.resolve(p).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+  const trimmed = p.trim();
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return path.win32.normalize(trimmed).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+  }
+  return path.resolve(trimmed).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
 }
 
 function unescapePbtxtString(raw: string): string {

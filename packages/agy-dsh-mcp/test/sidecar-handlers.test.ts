@@ -78,11 +78,14 @@ describe('createSidecarApi', () => {
   let collabHome: string;
   let ws1: string;
   let ws2: string;
+  let testAppDataDir: string;
 
   beforeEach(() => {
     collabHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dsh-sc-home-'));
     ws1 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dsh-sc-ws1-'));
     ws2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dsh-sc-ws2-'));
+    testAppDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dsh-sc-appdata-'));
+    fs.mkdirSync(path.join(testAppDataDir, 'brain'), { recursive: true });
 
     execFileSync('git', ['init'], { cwd: ws1 });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ws1 });
@@ -98,6 +101,7 @@ describe('createSidecarApi', () => {
     fs.rmSync(collabHome, { recursive: true, force: true });
     fs.rmSync(ws1, { recursive: true, force: true });
     fs.rmSync(ws2, { recursive: true, force: true });
+    fs.rmSync(testAppDataDir, { recursive: true, force: true });
   });
 
   it('supports ETag short-circuiting, workspace filter preserving workspaces, flattened members/tasks, diff fileUri, and deleteRuns', async () => {
@@ -194,7 +198,7 @@ describe('createSidecarApi', () => {
       collabHome,
     );
 
-    const api = createSidecarApi({ collabHome });
+    const api = createSidecarApi({ collabHome, appDataDirs: [testAppDataDir] });
     const snap1 = api.listRunsSnapshot({}) as {
       unchanged: boolean;
       etag: string;
@@ -376,7 +380,7 @@ describe('createSidecarApi', () => {
   });
 
   it('supports long-poll waitRunsSnapshot wake/timeout and backfills edited line stats on timeline read', async () => {
-    const api = createSidecarApi({ collabHome });
+    const api = createSidecarApi({ collabHome, appDataDirs: [testAppDataDir] });
     await upsertRunEntry(
       {
         taskId: 'task_stats1',
@@ -643,7 +647,7 @@ describe('createSidecarApi', () => {
 
   it('exposes session plan snapshots and invalidates runs etag when plan.json is saved or cleared', async () => {
     const convId = 'dddd4444-4444-4444-8444-444444444444';
-    const api = createSidecarApi({ collabHome });
+    const api = createSidecarApi({ collabHome, appDataDirs: [testAppDataDir] });
 
     const globalPlanSnap = api.getSessionPlanSnapshot({});
     expect(globalPlanSnap.status).toBe(200);
@@ -794,7 +798,7 @@ describe('createSidecarApi', () => {
       collabHome,
     );
 
-    const api = createSidecarApi({ collabHome });
+    const api = createSidecarApi({ collabHome, appDataDirs: [testAppDataDir] });
     const allSnap = api.listRunsSnapshot({}) as {
       boards: Array<{
         boardId: string;

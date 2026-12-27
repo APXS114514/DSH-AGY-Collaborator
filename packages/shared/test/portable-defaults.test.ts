@@ -12,9 +12,16 @@ afterEach(() => {
 });
 
 describe('DSH launch selection', () => {
+  const origExecPath = process.execPath;
+  afterEach(() => {
+    Object.defineProperty(process, 'execPath', { value: origExecPath, configurable: true, writable: true });
+  });
+
   function fixture() {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh 安装 & '));
     tmpDirs.push(root);
+    const fakeExecPath = path.join(root, 'fake-node', 'bin', path.basename(origExecPath));
+    Object.defineProperty(process, 'execPath', { value: fakeExecPath, configurable: true, writable: true });
     const pkg = path.join(root, 'node_modules', '@deepseek-ai', 'dsh');
     const bin = path.join(pkg, 'lib', 'bin.js');
     fs.mkdirSync(path.dirname(bin), { recursive: true });
