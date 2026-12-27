@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: 'Comma-separated tags to build and publish in chronological order'
+        required: true
+        type: string
+        default: 'v2.9.0,v2.9.1,v2.9.2,v2.9.3,v2.9.4,v2.9.5,v2.9.6'
+      latest_tag:
+        description: 'Tag to mark as Latest release (leave empty for auto)'
+        required: false
+        type: string
+        default: 'v2.9.6'
+      overwrite:
+        description: 'Delete and recreate release if it already exists'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      REF_TAG: ${{ github.ref_name }}
+      INPUT_TAGS: ${{ inputs.tags }}
+      LATEST_TAG: ${{ inputs.latest_tag }}
+      OVERWRITE: ${{ inputs.overwrite }}
+
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Ensure zip is available
+        run: command -v zip >/dev/null || (sudo apt-get update && sudo apt-get install -y zip)
+
+      - name: Save changelog helper metadata before switching tags
+        run: |
+          mkdir -p /tmp/release-meta
+          cp CHANGELOG.md /tmp/release-meta/CHANGELOG.md
+          cp scripts/extract-changelog.mjs /tmp/release-meta/extract-changelog.mjs
+
+      - name: Build, package, and publish GitHub Releases
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAGS_STR="$REF_TAG"
+          else
+            TAGS_STR="$(printf '%s' "$INPUT_TAGS" | tr ',;\r\n\t' ' ')"
+          fi
+
+          for TAG in $TAGS_STR; do
+            echo "::group::Processing ${TAG}"
+
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "ERROR: tag refs/tags/${TAG} does not exist." >&2
+              exit 1
+            fi
+
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if [[ "$OVERWRITE" == "true" ]]; then
+                echo "Deleting existing release ${TAG}..."
+                gh release delete "$TAG" --yes
+              else
+                echo "Release ${TAG} already exists; skipping (set overwrite=true to recreate)."
+                echo "::endgroup::"
+                continue
+              fi
+            fi
+
+            rm -rf release packages/*/dist packages/dsh-collab-board/lib packages/agy-plugin/sidecars/dsh_board/main.mjs
+            git checkout --force "refs/tags/${TAG}"
+
+            pnpm install --frozen-lockfile
+            pnpm run build
+            pnpm run package:fast
+
+            ARCHIVE="release/agy-dsh-collab-${TAG}.zip"
+            if [[ ! -f "$ARCHIVE" ]]; then
+              echo "ERROR: expected archive ${ARCHIVE} was not produced." >&2
+              ls -la release || true
+              exit 1
+            fi
+
+            node /tmp/release-meta/extract-changelog.mjs "$TAG" /tmp/release-meta/CHANGELOG.md > /tmp/release-notes.md
+
+            FLAGS=()
+            if [[ "$TAG" == *-* ]]; then
+              FLAGS=(--prerelease --latest=false)
+            elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              if [[ -n "$LATEST_TAG" && "$TAG" == "$LATEST_TAG" ]]; then
+                FLAGS=(--latest)
+              elif [[ -n "$LATEST_TAG" ]]; then
+                FLAGS=(--latest=false)
+              fi
+            else
+              FLAGS=(--latest)
+            fi
+
+            gh release create "$TAG" "$ARCHIVE" \
+              --title "DSH-AGY-Collaborator ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              --verify-tag \
+              "${FLAGS[@]}"
+
+            echo "::endgroup::"
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              sleep 2
+            fi
+          done

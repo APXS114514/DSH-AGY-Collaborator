@@ -9,6 +9,11 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Saknutella/DSH-AGY-Collaborator/actions/workflows/ci.yml"><img src="https://github.com/Saknutella/DSH-AGY-Collaborator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/Saknutella/DSH-AGY-Collaborator/releases"><img src="https://img.shields.io/github/v/release/Saknutella/DSH-AGY-Collaborator" alt="Latest Release" /></a>
+</p>
+
+<p align="center">
   <a href="README.md">English</a> | 中文
 </p>
 
@@ -36,7 +41,7 @@
 
 ### 从 Releases 安装
 
-前往 [GitHub Releases](https://github.com/Saknutella/DSH-AGY-Collaborator/releases) 下载最新压缩包，解压后运行：
+前往 [GitHub Releases](https://github.com/Saknutella/DSH-AGY-Collaborator/releases) 下载最新压缩包（版本更新记录见 [CHANGELOG.md](CHANGELOG.md)），解压后运行：
 
 - **Windows**：双击 `install.cmd`（仅安装 Antigravity 插件）或 `install-all.cmd`（同时安装 DSH Web UI 面板）
 - **macOS / Linux**：`./install.sh` 或 `./install.sh --all`

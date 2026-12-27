@@ -9,6 +9,11 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Saknutella/DSH-AGY-Collaborator/actions/workflows/ci.yml"><img src="https://github.com/Saknutella/DSH-AGY-Collaborator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/Saknutella/DSH-AGY-Collaborator/releases"><img src="https://img.shields.io/github/v/release/Saknutella/DSH-AGY-Collaborator" alt="Latest Release" /></a>
+</p>
+
+<p align="center">
   English | <a href="README.zh.md">中文</a>
 </p>
 
@@ -36,7 +41,7 @@ Keep Antigravity in the driver's seat for architecture, reasoning, browser workf
 
 ### Install from Releases
 
-Download the latest archive from [GitHub Releases](https://github.com/Saknutella/DSH-AGY-Collaborator/releases), extract it, and run:
+Download the latest archive from [GitHub Releases](https://github.com/Saknutella/DSH-AGY-Collaborator/releases) (see [CHANGELOG.md](CHANGELOG.md) for release notes), extract it, and run:
 
 - **Windows**: `install.cmd` (Antigravity plugin) or `install-all.cmd` (also installs the DSH Web UI board)
 - **macOS / Linux**: `./install.sh` or `./install.sh --all`
