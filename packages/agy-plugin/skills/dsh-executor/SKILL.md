@@ -61,7 +61,7 @@ Pass `permissionMode` on `dsh_dispatch` or dynamically switch mid-session with `
 ## 5. Cross-Engine 0-Token Shared Message Board & Upward Help
 
 - Optional coordination via `boardId` (and `boardChannel`, `supervisor`) on `dsh_dispatch`, plus MCP tools `dsh_board_post`, `dsh_board_read`, `dsh_board_wait`, and `dsh_board_members`.
-- **0-Token Infrastructure**: Storage under `<AGY_DSH_COLLAB_HOME>/boards/<boardId>/` and `BoardWatcher` auto-wake (`@name`, `@all`, `@#channel` -> `dsh_send_message`) consume zero LLM tokens. Keep board messages concise (conclusions, blockers, `#seq`, file paths—no raw dumps) and pull incrementally with `since`.
+- Board storage and polling are local. Waking a worker can start a billable model turn. Use `kind: "report"` for updates and citations. Use `post` or `handoff` with `@name`, `@all` or `@#channel` to request action. Busy workers receive unread directives after their current turn. Keep messages concise and pull incrementally with `since`.
 - **No Reverse Orchestration & Standardized Upward Help**:
   - DSH workers **never** spawn or schedule Antigravity agents.
   - Upon completion, DSH workers report to `@<supervisor>` / `@boss`.

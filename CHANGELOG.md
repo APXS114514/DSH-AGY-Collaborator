@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.9.7] - 2026-12-27
+
+### Added
+- Include MCP startup instructions and show the effective model policy source and timestamp in `dsh_list_models`. Legacy policies without timestamps use the configuration file's modification time.
+- Detect DeepSeek Harness Desktop on Windows and the bundled launcher in standard macOS Applications folders.
+- Check the SDK handshake from the installer or the sidecar Models tab without a model request. The sidecar reports the runtime, DSH version when available and credential readiness.
+
+### Fixed
+- Inherit MCP tools in the bundled swarm supervisor without registering the host's deferred MCP dispatcher as a native tool.
+- Defer board prompts until workers finish their current turn. Skip directives already read by the worker and keep report citations from waking peers.
+- Guide Windows read-only workers toward native file tools for Unicode paths and constrained PowerShell sessions.
+- Recognize the Desktop ASAR both as a file under Node.js and as a virtual directory in Antigravity's Electron sidecar. Report missing files, launch errors and failed SDK handshakes separately in the sidecar's language.
+- Launch the Windows Desktop executable with its bundled CLI and isolated child environment, avoiding direct execution of `dsh.cmd`.
+- Keep explicit SDK commands and compatible npm CLI installations first. Preserve custom MCP environment variables on plugin upgrades.
+
 ## [2.9.6] - 2026-12-26
 
 ### Added
@@ -78,7 +93,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Native Antigravity `dsh_board` sidecar** (`Overview`, `Runs`, `Members`, `Graph`, `Models`, `Board`), slim single-file inline MCP App UI (`< 600 KiB`) with GFM tables and LaTeX-to-MathML rendering, optional `dsh web` plugin (`dsh-agy-collab-board`), and procedural `22x18` Pixel Whale Pod avatars (Boss + 10+1 department hats + worker states).
 - Portable cross-platform defaults (`~/.dsh-agy-collab`), dynamic `dsh` binary resolution, release packager (`scripts/package-release.mjs`), and automated unit/integration test + mock smoke suite.
 
-[Unreleased]: https://github.com/Saknutella/DSH-AGY-Collaborator/compare/v2.9.6...HEAD
+[Unreleased]: https://github.com/Saknutella/DSH-AGY-Collaborator/compare/v2.9.7...HEAD
+[2.9.7]: https://github.com/Saknutella/DSH-AGY-Collaborator/compare/v2.9.6...v2.9.7
 [2.9.6]: https://github.com/Saknutella/DSH-AGY-Collaborator/compare/v2.9.5...v2.9.6
 [2.9.5]: https://github.com/Saknutella/DSH-AGY-Collaborator/compare/v2.9.4...v2.9.5
 [2.9.4]: https://github.com/Saknutella/DSH-AGY-Collaborator/compare/v2.9.3...v2.9.4

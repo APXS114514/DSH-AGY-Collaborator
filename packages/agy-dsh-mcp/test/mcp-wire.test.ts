@@ -45,6 +45,8 @@ describe('MCP Wire Protocol', () => {
     });
     client = new Client({ name: 'wire-test-client', version: '0.1.0' });
     await client.connect(transport);
+    expect(client.getInstructions()).toContain('dsh_list_models');
+    expect(client.getInstructions()).toContain('NEEDS_ASSISTANCE');
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name);
@@ -451,5 +453,43 @@ describe('MCP Wire Protocol', () => {
     expect(
       (globalDefaultCall.structuredContent as { defaults?: { modelKey?: string } }).defaults?.modelKey,
     ).toBe('deepseek-official/deepseek-v4-pro');
+
+    // A first read can inherit Pro before the Models UI saves a Flash override for this conversation.
+    const conversationId = 'wire-new-session';
+    const list = { name: 'dsh_list_models', arguments: { conversationId, includeAll: true } };
+    const inherited = await client.callTool(list);
+    expect(inherited.structuredContent).toMatchObject({
+      rootConversationId: conversationId,
+      policySource: 'global-default',
+      defaults: { model: 'deepseek-v4-pro' },
+    });
+    expect(inherited.content).toMatchObject([{ text: expect.stringContaining('scope=session | policySource=global-default') }]);
+    expect(fs.existsSync(path.join(tempHome, 'sessions', conversationId, 'model-policy.json'))).toBe(false);
+    const saved = await client.callTool({
+      name: 'dsh_app_set_session_models',
+      arguments: {
+        conversationId,
+        defaultModelKey: 'deepseek-official/deepseek-flash',
+        models: [{ modelKey: 'deepseek-official/deepseek-flash', reasoningEffort: 'high' }],
+      },
+    });
+    expect(saved.isError).not.toBe(true);
+    const updated = await client.callTool(list);
+    expect(updated.structuredContent).toMatchObject({ policySource: 'session', defaults: { model: 'deepseek-flash' } });
+    const { updatedAt } = (saved.structuredContent as { policy: { updatedAt: string } }).policy;
+    expect(updated.content).toMatchObject([{ text: expect.stringContaining(`scope=session | policySource=session | policyUpdatedAt=${updatedAt}`) }]);
+    const global = await client.callTool({ name: 'dsh_list_models', arguments: {} });
+    expect(global.structuredContent).toMatchObject({ policySource: 'global-default', defaults: { model: 'deepseek-v4-pro' } });
+    expect(global.content).toMatchObject([{ text: expect.stringContaining('scope=global | policySource=global-default') }]);
+
+    // Reading legacy policies without updatedAt must not make the policy appear newly saved.
+    for (const file of [path.join(tempHome, 'config.json'), path.join(tempHome, 'sessions', conversationId, 'model-policy.json')]) {
+      const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+      delete (config.defaultModelPolicy ?? config).updatedAt;
+      fs.writeFileSync(file, JSON.stringify(config));
+      fs.utimesSync(file, 1700000000, 1700000000);
+      const legacy = await client.callTool({ name: 'dsh_list_models', arguments: config.defaultModelPolicy ? {} : { conversationId } });
+      expect(legacy.content).toMatchObject([{ text: expect.stringContaining('policyUpdatedAt=2023-11-14T22:13:20.000Z') }]);
+    }
   });
 });

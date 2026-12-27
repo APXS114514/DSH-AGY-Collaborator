@@ -214,7 +214,7 @@ export function loadSessionModelPolicy(
               source: 'session',
               policy: {
                 version: 1,
-                updatedAt: typeof parsed.updatedAt === 'string' && parsed.updatedAt ? parsed.updatedAt : new Date().toISOString(),
+                updatedAt: typeof parsed.updatedAt === 'string' && parsed.updatedAt ? parsed.updatedAt : fs.statSync(policyPath).mtime.toISOString(),
                 defaultModelKey,
                 models: validEntries,
               },

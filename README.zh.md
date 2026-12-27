@@ -37,7 +37,10 @@
 
 ## 快速开始
 
-**前置条件：** 已安装 Google Antigravity、Node.js ≥ 18（推荐 22+），以及已配置好 API Key 的 [`@deepseek-ai/dsh`](https://github.com/deepseek-ai/deepseek-harness)。（仅在源码构建或安装可选的 DSH Web UI 面板时需要 `pnpm`。）
+安装 Google Antigravity 和 Node.js ≥ 18（推荐 22+，用于安装器和 MCP 服务），再用 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 配好模型和 API Key。仅源码构建和可选的 DSH Web UI 面板需要 `pnpm`。
+
+- **Windows Desktop** 用户可直接安装插件。插件会查找默认安装目录、PATH 中的 Desktop 启动器和已注册的安装位置，并用 Desktop 自带的运行时启动 SDK。无需全局安装 CLI、修改 PATH 或编辑 MCP 配置。
+- **CLI** 用户可以继续使用原有 npm 安装，Node.js 还需满足该 CLI 的版本要求。macOS 支持查找系统和个人“应用程序”目录中的 Desktop 启动器。Linux 可使用 PATH 中的 `dsh`。
 
 ### 从 Releases 安装
 
@@ -60,9 +63,17 @@ node scripts/install-agy-plugin.mjs
 
 ## 使用方式
 
+打开 **DSH Collab → Models → 检测 SDK**，可查看运行来源、可获取的 DSH 版本、握手结果和模型凭据状态。安装器和侧边栏使用临时目录执行握手，不向模型发送请求。握手成功表示 SDK 能启动，模型访问权限和余额仍由渠道决定。
+
+插件优先使用 `AGY_DSH_SDK_COMMAND` 指定的完整命令（需自带 `--profile sdk`），然后查找 `AGY_DSH_ROOT` 指定的 npm 包目录和本机已安装的 npm CLI。Windows 上缺少 CLI 或检测到 Node 版本不匹配时，会尝试 Desktop。升级会保留已有的自定义 MCP 环境变量。仅写在 `mcp_config.json` 里的覆盖值只对 MCP 生效，侧边栏检测的是自身可见的环境。
+
 - **`/dsh-collab <任务>`** — 使用当前会话已勾选的模型池派发编码任务（支持单次覆盖 `model=...` 与 `effort=...`）。
 - **`/dsh-swarm <目标>`** — 在后台异步运行并行 DSH Worker，不阻塞当前 Antigravity 主会话。
 - **DSH Collab 侧边栏** — 在 Antigravity 插件面板中打开，实时查看执行过程、文件 Diff、模型池配置与共享板讨论。
+
+`dsh_list_models` 会显示默认模型的配置来源。新会话在单独保存模型池前会沿用全局默认值。Windows 只读任务优先使用原生文件工具，避免受限 PowerShell 的编码错误影响中文路径。
+
+消息板上用 `report` 汇报结果，引用同伴不会唤醒对方。需要对方执行任务时，用 `post` 或 `handoff` 并指定 `@成员名`。忙碌的成员会在本轮结束后收到仍未读的指令。唤醒成员可能产生模型调用费用。
 
 ## 本地开发
 

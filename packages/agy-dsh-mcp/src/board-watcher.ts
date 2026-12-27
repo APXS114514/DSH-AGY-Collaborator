@@ -5,6 +5,7 @@ import {
   getCollabPaths,
   readBoardMessages,
   readBoardRoster,
+  shouldWakeMember,
   type BoardMember,
   type BoardMessage,
   type BoardMessageKind,
@@ -81,6 +82,22 @@ export class BoardWatcher {
     void this.scanBoard(cleanId);
   }
 
+  // A running SDK queues each prompt as another billable turn. Wait until it is idle so
+  // its own board_read calls can consume messages first. Deliver one unread directive
+  // at a time, giving the next turn a chance to read other outstanding messages.
+  async deliverAtIdle(boardId: string, name: string, taskId: string): Promise<boolean> {
+    const member = readBoardRoster(boardId, this.collabHome).members[name];
+    if (!member || member.taskId !== taskId || member.status !== 'active') return false;
+    const messages = readBoardMessages(boardId, { since: member.deliveredSeq, limit: Number.MAX_SAFE_INTEGER }, this.collabHome);
+    for (const msg of messages) {
+      if (!shouldWakeMember(member, msg)) continue;
+      if (!advanceMemberDeliveredSeq(boardId, name, msg.seq, this.collabHome, taskId)) continue;
+      await this.onWakeDshMember(member, msg);
+      return true;
+    }
+    return false;
+  }
+
   async scanBoard(boardId: string): Promise<void> {
     const cleanId = boardId.trim();
     if (!cleanId) return;
@@ -115,23 +132,12 @@ export class BoardWatcher {
 
           for (const member of dshMembers) {
             if (msg.seq <= (member.deliveredSeq || 0)) continue;
-            if (msg.author === member.name) continue;
-            if (member.status === 'interrupted') continue;
-
-            const isAuthorityReply = msg.authorKind === 'boss' || msg.authorKind === 'supervisor';
-            if (member.status === 'needs_assistance' && !isAuthorityReply) continue;
-
-            const matched =
-              member.status === 'needs_assistance'
-                ? msg.mentions.includes(`@${member.name}`)
-                : msg.mentions.includes('@all') ||
-                  msg.mentions.includes(`@${member.name}`) ||
-                  msg.mentions.includes(`@#${member.channel}`);
-            if (!matched) continue;
-
-            const claimed = advanceMemberDeliveredSeq(cleanId, member.name, msg.seq, this.collabHome);
+            if (member.status === 'active' || !shouldWakeMember(member, msg)) continue;
+            const claimed = advanceMemberDeliveredSeq(cleanId, member.name, msg.seq, this.collabHome, member.taskId);
             if (!claimed) continue;
             member.deliveredSeq = msg.seq;
+            // A successful resume owns the remaining messages until its next idle boundary.
+            member.status = 'active';
             await this.onWakeDshMember(member, msg).catch(() => undefined);
           }
 

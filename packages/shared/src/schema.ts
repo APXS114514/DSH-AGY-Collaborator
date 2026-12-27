@@ -176,6 +176,8 @@ export interface BoardMember {
   conversationId?: string;
   status: 'active' | 'idle' | 'needs_assistance' | 'completed' | 'interrupted';
   deliveredSeq: number;
+  /** Exact worker reads above the cursor. A filtered board_read can leave gaps. */
+  readSeqs?: number[];
   updatedAt: string;
 }
 

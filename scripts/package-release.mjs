@@ -19,6 +19,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const argv = process.argv.slice(2);
@@ -83,7 +84,16 @@ delete boardPkg.scripts;
 fs.writeFileSync(path.join(boardDest, 'package.json'), JSON.stringify(boardPkg, null, 2) + '\n', 'utf8');
 
 const releaseDir = path.join(root, 'scripts', 'release');
-for (const f of ['install.mjs', 'install.cmd', 'install-all.cmd', 'install.sh']) {
+// Include the same runtime discovery and SDK probe used by the plugin, without requiring a checkout or npm.
+await build({
+  entryPoints: [path.join(releaseDir, 'install.mjs')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'esm',
+  outfile: path.join(stageDir, 'install.mjs'),
+});
+for (const f of ['install.cmd', 'install-all.cmd', 'install.sh']) {
   fs.copyFileSync(path.join(releaseDir, f), path.join(stageDir, f));
 }
 try {

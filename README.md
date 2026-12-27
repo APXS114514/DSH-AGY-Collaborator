@@ -37,7 +37,10 @@ Keep Antigravity in the driver's seat for architecture, reasoning, browser workf
 
 ## Quick Start
 
-**Prerequisites:** Google Antigravity, Node.js ≥ 18 (22+ recommended), and [`@deepseek-ai/dsh`](https://github.com/deepseek-ai/deepseek-harness) configured with your API key(s). (`pnpm` is only needed when building from source or installing the optional DSH Web UI board.)
+Install Google Antigravity and Node.js ≥ 18 (22+ recommended for the installer and MCP server). Configure your models and API keys in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). Only source builds and the optional DSH Web UI board require `pnpm`.
+
+- **Windows Desktop** users can install the plugin directly. It finds Desktop via its default locations, launcher on PATH or registered installation and runs the SDK with the bundled runtime. No global CLI installation, PATH change or MCP configuration is required.
+- **CLI** users can keep their existing npm installation and must meet its Node.js requirements. On macOS the plugin also checks the system and user Applications folders for the Desktop launcher. Linux supports `dsh` on PATH.
 
 ### Install from Releases
 
@@ -60,9 +63,17 @@ node scripts/install-agy-plugin.mjs
 
 ## Usage
 
+Open **DSH Collab → Models → Check SDK** to see the runtime, DSH version when available, SDK handshake result and credential status. The installer and sidecar run the handshake in a temporary directory without sending model requests. A successful handshake confirms SDK startup. Provider access and billing are separate.
+
+An explicit `AGY_DSH_SDK_COMMAND` takes priority and must include `--profile sdk`. Next come the npm package directory specified by `AGY_DSH_ROOT` and the installed npm CLI. Windows tries Desktop when the CLI is missing or its Node version requirement is known to be incompatible. Upgrades preserve custom MCP environment variables. The sidecar checks its own environment, so overrides set solely in `mcp_config.json` apply only to MCP.
+
 - **`/dsh-collab <task>`** — Delegate a task to DSH using the current session's model pool (supports one-shot `model=...` and `effort=...` overrides).
 - **`/dsh-swarm <goal>`** — Run parallel DSH workers asynchronously in the background while keeping the main Antigravity session free.
 - **DSH Collab Sidecar** — Open from Antigravity's plugin panel to monitor live progress, inspect diffs, switch session models, and browse shared board threads.
+
+`dsh_list_models` shows where the default model came from. New sessions inherit the global default until a session policy is saved. On Windows, read-only workers are prompted to use native file tools for Unicode paths to avoid encoding errors in constrained PowerShell sessions.
+
+Use `report` for board updates. Citing a peer in a report leaves them idle. To request action, use `post` or `handoff` with `@name`. Busy workers receive unread directives after their current turn. Waking a worker can start a billable model turn.
 
 ## Development
 

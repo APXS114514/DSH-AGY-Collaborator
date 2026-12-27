@@ -1,5 +1,7 @@
 export * from './paths.js';
 export * from './dsh-locate.js';
+export * from './dsh-runtime.js';
+export * from './dsh-probe.js';
 export * from './schema.js';
 export * from './patch-parser.js';
 export * from './credentials.js';

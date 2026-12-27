@@ -278,7 +278,7 @@ function buildBoardPromptHeader(opts: {
   return [
     `[Collaboration Board Context]`,
     `boardId="${opts.boardId}" | channel="#${opts.channel}" | yourHandle="@${opts.memberName}" | supervisor="@${sup}"`,
-    `Use mcp__collab_board__board_post for concise conclusions (#seq/file paths only), mcp__collab_board__board_read for incremental updates, and mcp__collab_board__board_request_help to hand control back to @${sup} if blocked or needing Antigravity tools/guidance (never spawn Antigravity sessions). Report completion to @${sup}.`,
+    `Use mcp__collab_board__board_post for concise conclusions (#seq/file paths only), mcp__collab_board__board_read for incremental updates, and mcp__collab_board__board_request_help to hand control back to @${sup} if blocked or needing Antigravity tools/guidance (never spawn Antigravity sessions). Report completion to @${sup} with kind="report". Use kind="handoff" with @name only when another worker needs to act.`,
     '',
   ].join('\n');
 }
@@ -504,7 +504,7 @@ export class TaskManager {
           taskId: member.taskId,
           message: prompt,
           wait: false,
-        }).catch(() => undefined);
+        });
       },
       onHelpSignal: async (member, msg) => {
         const targetTaskId = member?.taskId || msg.taskId;
@@ -985,7 +985,13 @@ export class TaskManager {
       if (promptToSend.trim().startsWith('/')) {
         await client.query(dshSessionId, promptToSend);
       } else {
-        await client.prompt(dshSessionId, promptToSend);
+        // DSH's Windows read-only shell may reject even its own .NET encoding preamble.
+        const hint = process.platform === 'win32' && permissionMode === 'read-only'
+          ? `[Windows read-only] Workspace: ${JSON.stringify(effectiveCwd)}. Prefer native read/glob/grep for Unicode paths. ` +
+            'In PowerShell ConstrainedLanguage use simple cmdlets and scalar output. Avoid .NET calls, [pscustomobject] and encoding assignments. ' +
+            'Verify garbled output with native tools and report unresolved errors without escalating.\n'
+          : '';
+        await client.prompt(dshSessionId, hint + promptToSend);
       }
     } catch (err) {
       runtime.finished = true;
@@ -1579,6 +1585,12 @@ export class TaskManager {
           return;
         }
 
+        if (runtime.entry.boardId && !runtime.mapper.lastError) {
+          const delivered = await this.boardWatcher.deliverAtIdle(
+            runtime.entry.boardId, runtime.entry.memberName || 'dsh-lead', runtime.taskId,
+          );
+          if (delivered || runtime.turnEpoch !== epochBefore) continue;
+        }
         runtime.finished = true;
         runtime.entry.status = runtime.mapper.lastError ? 'FAILED' : 'COMPLETED';
         if (runtime.mapper.lastError) runtime.entry.error = runtime.mapper.lastError;
@@ -1633,7 +1645,7 @@ export class TaskManager {
       }
     } finally {
       await runtime.client.shutdown().catch(() => undefined);
-      this.active.delete(runtime.taskId);
+      if (this.active.get(runtime.taskId) === runtime) this.active.delete(runtime.taskId);
     }
   }
 

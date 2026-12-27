@@ -55,6 +55,7 @@ describe('Permission presets and safety guardrails', () => {
     });
     expect(run.permissionMode).toBe('read-only');
     expect(run.status).toBe('COMPLETED');
+    if (process.platform === 'win32') expect(run.summary).toContain('[Windows read-only]');
 
     await expect(
       manager.setPermission({
@@ -72,6 +73,7 @@ describe('Permission presets and safety guardrails', () => {
     });
     expect(allowedFull.permissionMode).toBe('danger-full-access');
     expect(allowedFull.status).toBe('COMPLETED');
+    expect(allowedFull.summary).not.toContain('[Windows read-only]');
   });
 
   it('switches permission presets mid-session (workspace-write -> auto / read-only) via /permission', async () => {

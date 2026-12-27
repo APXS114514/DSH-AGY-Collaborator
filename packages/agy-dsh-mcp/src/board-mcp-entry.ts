@@ -1,7 +1,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { postBoardMessage, readBoardMessages } from '@agy-dsh-collab/shared';
+import { acknowledgeBoardRead, postBoardMessage, readBoardMessages } from '@agy-dsh-collab/shared';
 import { z } from 'zod';
 
 interface BoardCliArgs {
@@ -102,7 +102,7 @@ export async function runBoardMcpCli(argv: string[]): Promise<void> {
           properties: {
             body: { type: 'string', description: 'Concise message, findings, or handoff note (can mention @name / @all).' },
             channel: { type: 'string', description: `Target channel (defaults to "${cfg.channel}").` },
-            kind: { type: 'string', enum: ['post', 'report', 'handoff'], description: 'Message type (default post).' },
+            kind: { type: 'string', enum: ['post', 'report', 'handoff'], description: 'Use report for FYI or completion (no automatic wake). Use post or handoff with @name to request action.' },
             mentions: { type: 'array', items: { type: 'string' }, description: 'Optional explicit @mentions.' },
           },
         },
@@ -174,6 +174,7 @@ export async function runBoardMcpCli(argv: string[]): Promise<void> {
           },
           cfg.collabHome,
         );
+        if (cfg.taskId) acknowledgeBoardRead(cfg.boardId, cfg.author, cfg.taskId, msgs, cfg.collabHome);
         const lines =
           msgs.length === 0
             ? [`[Board ${cfg.boardId}] No new messages.`]

@@ -124,10 +124,42 @@ export function upsertBoardMember(
       deliveredSeq: memberInput.deliveredSeq ?? prev?.deliveredSeq ?? 0,
       updatedAt: nowIso,
     };
+    if (prev?.taskId !== member.taskId) delete member.readSeqs;
     roster.members[member.name] = member;
     roster.updatedAt = nowIso;
     writeFileAtomicSync(rosterPath, JSON.stringify(roster, null, 2) + '\n');
     return member;
+  });
+}
+
+/** Reports are visible to readers but citing a peer in a report does not assign them another turn. */
+export function shouldWakeMember(member: BoardMember, msg: BoardMessage): boolean {
+  if (msg.author === member.name || member.status === 'interrupted' || msg.kind === 'report') return false;
+  const direct = msg.mentions.includes(`@${member.name}`);
+  if (member.status === 'needs_assistance') {
+    return direct && (msg.authorKind === 'boss' || msg.authorKind === 'supervisor');
+  }
+  return direct || msg.mentions.includes('@all') || msg.mentions.includes(`@#${member.channel}`);
+}
+
+/** Only the worker's own MCP tool acknowledges reads. UI and supervisor queries stay observational. */
+export function acknowledgeBoardRead(
+  boardId: string, name: string, taskId: string, messages: BoardMessage[], homeOverride?: string,
+): void {
+  if (!messages.length) return;
+  const paths = getCollabPaths(homeOverride);
+  const rosterPath = paths.boardMembersPath(boardId);
+  withBoardLockSync(paths.boardDir(boardId), () => {
+    const roster = readRosterUnlocked(rosterPath, boardId);
+    const member = roster.members[name];
+    if (!member || member.taskId !== taskId || member.kind !== 'dsh') return;
+    const read = new Set(member.readSeqs);
+    for (const msg of messages) {
+      if (msg.boardId === boardId && msg.seq > member.deliveredSeq && shouldWakeMember(member, msg)) read.add(msg.seq);
+    }
+    if (read.size === (member.readSeqs?.length ?? 0)) return;
+    member.readSeqs = [...read];
+    writeFileAtomicSync(rosterPath, JSON.stringify(roster, null, 2) + '\n');
   });
 }
 
@@ -136,6 +168,7 @@ export function advanceMemberDeliveredSeq(
   memberName: string,
   seq: number,
   homeOverride?: string,
+  expectedTaskId?: string,
 ): boolean {
   const paths = getCollabPaths(homeOverride);
   const boardDir = paths.boardDir(boardId);
@@ -144,12 +177,17 @@ export function advanceMemberDeliveredSeq(
   return withBoardLockSync(boardDir, () => {
     const roster = readRosterUnlocked(rosterPath, boardId);
     const member = roster.members[memberName];
-    if (!member || member.deliveredSeq >= seq) return false;
+    if (!member || member.deliveredSeq >= seq || (expectedTaskId && member.taskId !== expectedTaskId)) return false;
+    const alreadyRead = member.readSeqs?.includes(seq);
+    if (member.readSeqs) {
+      member.readSeqs = member.readSeqs.filter((n) => n > seq);
+      if (!member.readSeqs.length) delete member.readSeqs;
+    }
     member.deliveredSeq = seq;
     member.updatedAt = new Date().toISOString();
     roster.updatedAt = member.updatedAt;
     writeFileAtomicSync(rosterPath, JSON.stringify(roster, null, 2) + '\n');
-    return true;
+    return !alreadyRead;
   });
 }
 

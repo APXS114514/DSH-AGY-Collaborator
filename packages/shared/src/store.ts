@@ -96,7 +96,7 @@ export async function writeFileAtomic(filePath: string, content: string): Promis
   throw lastError;
 }
 
-function sanitizePolicy(raw: unknown): SessionModelPolicy | undefined {
+function sanitizePolicy(raw: unknown, configPath: string): SessionModelPolicy | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Partial<SessionModelPolicy>;
   if (!Array.isArray(obj.models) || obj.models.length === 0) return undefined;
@@ -131,7 +131,7 @@ function sanitizePolicy(raw: unknown): SessionModelPolicy | undefined {
   const defaultModelKey = entries.some((e) => e.modelKey === rawDefault) ? rawDefault : entries[0]!.modelKey;
   return {
     version: 1,
-    updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date().toISOString(),
+    updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : fs.statSync(configPath).mtime.toISOString(),
     defaultModelKey,
     models: entries,
   };
@@ -155,7 +155,7 @@ export function loadConfig(homeOverride?: string): CollabConfig {
     )
       ? (rawEffort as ReasoningEffort)
       : DEFAULT_CONFIG.defaultReasoningEffort;
-    const defaultModelPolicy = sanitizePolicy(parsed.defaultModelPolicy);
+    const defaultModelPolicy = sanitizePolicy(parsed.defaultModelPolicy, paths.configPath);
     const customProviders =
       parsed.customProviders && typeof parsed.customProviders === 'object' && !Array.isArray(parsed.customProviders)
         ? parsed.customProviders

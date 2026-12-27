@@ -1,6 +1,6 @@
 {
   "name": "dsh_board",
-  "version": "2.9.6",
+  "version": "2.9.7",
   "type": "module",
   "description": "Native DSH Collab board sidecar"
 }

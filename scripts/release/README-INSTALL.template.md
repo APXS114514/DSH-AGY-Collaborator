@@ -8,7 +8,7 @@
 | :--- | :--- |
 | Google Antigravity | 已安装并至少启动过一次 |
 | Node.js ≥ 18（推荐 22+） | 用来运行安装脚本和 MCP Server |
-| DeepSeek Harness (`dsh`) | `npm i -g @deepseek-ai/dsh`，并已在 `~/.dsh` 配好 DeepSeek（或其它渠道）API Key |
+| DeepSeek Harness | Windows 可直接用 Desktop，也支持已安装的 npm CLI。请先在 DSH 配好模型与 API Key |
 | pnpm（仅安装 DSH Web 展示板时需要） | `npm i -g pnpm` |
 
 ## 1. 一键安装
@@ -21,6 +21,8 @@
 
 先看看会做什么而不改动任何文件：`node install.mjs --all --dry-run`
 
+Windows 下会自动查找 Desktop，无需添加 PATH 或单独安装 npm CLI。已安装的兼容 npm CLI 优先。安装器会尝试在临时目录中进行 SDK 握手，不调用模型。升级会保留 MCP 自定义环境变量。若已有自定义启动设置，安装器会跳过握手，避免执行配置文件中的命令。
+
 安装内容：
 
 1. **Antigravity 插件** → `~/.gemini/config/plugins/agy-dsh-collab`（MCP Server、`/dsh-collab` 等技能、规则、DSH Collab 侧边栏、像素风图标）
@@ -31,7 +33,7 @@
 
 1. 重启 Antigravity（或刷新 Customizations 页面）→ 插件列表出现 **DSH Collab Executor** 且已启用。
 2. 新开对话，输入 `/dsh`，应能补全 `/dsh-collab`；右上角 `+ → Plugins → DSH Collab` 可打开侧边栏。
-3. 对话里试一句：「用 DSH 帮我列出当前可用的模型」（会调用 `dsh_list_models`）。
+3. 在 **DSH Collab → Models → 检测 SDK** 查看运行来源、版本和握手结果。模型列表和凭据就绪状态单独显示。仅在 MCP 配置中设置的自定义命令不会传给侧边栏。
 4. 装了展示板的话：重启 `dsh web` 并 Ctrl+F5，左侧出现「AGY 协同」面板。
 
 ## 3. 数据与安全
@@ -43,11 +45,11 @@
 
 ## 4. 常见问题
 
-- **找不到 dsh**：确认 `dsh --version` 可用；或设置 `AGY_DSH_ROOT` 指向 `@deepseek-ai/dsh` 的安装目录。
+- **找不到 DSH**：确认 Desktop 安装完整，或设置 `AGY_DSH_ROOT` 指向 `@deepseek-ai/dsh` 的 npm 包目录。自定义 `AGY_DSH_SDK_COMMAND` 需包含 `--profile sdk`。更改环境后重启 Antigravity。
 - **`pnpm install` 失败**：先手动在 `~/.dsh/profiles/web` 里执行 `pnpm install` 看报错；安装器已自动回滚，不会留下半成品。
 - **侧边栏空白/没出现**：重启 Antigravity；仍无请把 `~/.gemini/antigravity/sidecar_data/agy-dsh-collab/dsh_board/logs/sidecar.log` 发给我。
 - **想卸载**：`node install.mjs --uninstall`（加 `--all` 同时卸载展示板）。协作数据目录不会被删除，如需清理请手动删除。
 
 ## 5. 反馈时请附上
 
-操作系统与 Node 版本、`dsh --version`、`MANIFEST.json` 里的 version、以及上面的 sidecar 日志。
+操作系统与 Node 版本、侧边栏 SDK 检测结果、`MANIFEST.json` 里的 version、以及脱敏后的 sidecar 日志。

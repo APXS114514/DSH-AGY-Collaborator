@@ -234,6 +234,17 @@
 
       <!-- Models Tab -->
       <section id="tab-models" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-models">
+        <section class="runtime-check" aria-labelledby="runtime-title">
+          <div class="runtime-head">
+            <strong id="runtime-title">DSH runtime</strong>
+            <button id="btn-runtime-check" type="button" class="ghost-btn sm" aria-controls="runtime-result">Check SDK</button>
+          </div>
+          <div id="runtime-result" role="status" aria-atomic="true">
+            <div id="runtime-status">SDK not checked</div>
+            <div id="runtime-error" class="model-err"></div>
+          </div>
+          <div id="runtime-models"></div>
+        </section>
         <div id="models-panel" class="models-panel"></div>
       </section>
 

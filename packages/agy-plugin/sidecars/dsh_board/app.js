@@ -5805,6 +5805,75 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       : `${rawLabel} · Click to configure Session model pool & default thinking effort`;
   }
 
+  const runtimeZh = /^zh\b/i.test(window.navigator.language);
+  const runtimeErrorsZh = {
+    not_found: '未找到 DSH。请安装桌面版，或将 AGY_DSH_ROOT 指向 CLI 包目录。',
+    desktop_incomplete: '桌面版安装文件缺失或无法访问。请检查文件权限或修复安装。',
+    invalid_command: '请将 AGY_DSH_SDK_COMMAND 设为可执行文件路径或 JSON 格式的命令参数数组。',
+    launch_failed: '无法启动 DSH。请检查启动路径和执行权限。',
+    temp_home_failed: '无法创建或清理 DSH 临时目录。请检查临时目录权限。',
+    sdk_timeout: 'SDK 握手超时。请检查运行环境和 SDK 配置。',
+    sdk_input_closed: 'DSH 提前关闭了 SDK 输入通道。请检查 DSH 版本。',
+    sdk_read_failed: '无法读取 SDK 握手响应，请重新检测。',
+    sdk_exited: 'DSH 在握手完成前退出。请检查 DSH 版本和 SDK 配置。',
+    sdk_rejected: 'DSH 拒绝了 SDK 握手请求。请检查 DSH 版本和 SDK 配置。',
+  };
+
+  function renderRuntimeModels() {
+    const catalog = state.sessionModels;
+    const summary = $('runtime-models');
+    if (!summary) return;
+    if (!Array.isArray(catalog?.providers) || !Array.isArray(catalog.models) || state.modelError) {
+      summary.textContent = runtimeZh ? '模型和凭据状态暂不可用' : 'Model and credential status unavailable';
+      return;
+    }
+    const ready = catalog.providers.filter((p) => p.keyStatus === 'ready').length;
+    const total = catalog.providers.length;
+    summary.textContent = runtimeZh
+      ? `已发现 ${catalog.models.length} 个模型 · ${ready}/${total} 个渠道的凭据已就绪`
+      : `Models found: ${catalog.models.length} · Provider credentials ready: ${ready}/${total}`;
+  }
+
+  async function checkRuntime() {
+    const button = $('btn-runtime-check');
+    if (button.disabled) return;
+    const status = $('runtime-status');
+    const error = $('runtime-error');
+    button.disabled = true;
+    status.dataset.state = 'checking';
+    status.textContent = runtimeZh ? '正在检测 SDK 握手…' : 'Checking SDK handshake…';
+    error.textContent = '';
+    try {
+      const result = await postJson('/api/runtime', {});
+      const sources = {
+        desktop: 'Desktop',
+        npm: 'npm CLI',
+        path: 'CLI (PATH)',
+        custom: runtimeZh ? '自定义命令' : 'Custom command',
+        unknown: runtimeZh ? '未识别运行环境' : 'Unknown runtime',
+      };
+      const source = sources[result.source] || sources.unknown;
+      const handshake = result.ready
+        ? (runtimeZh ? 'SDK 握手成功' : 'SDK handshake passed')
+        : (runtimeZh ? 'SDK 未就绪' : 'SDK unavailable');
+      status.dataset.state = result.ready ? 'ready' : 'failed';
+      const version = result.version || (result.ready ? (runtimeZh ? '版本未知' : 'Version unknown') : '');
+      status.textContent = [source, version, handshake].filter(Boolean).join(' · ');
+      if (!result.ready) {
+        error.textContent = runtimeZh
+          ? runtimeErrorsZh[result.errorCode] || '请检查 DSH 安装和启动配置。'
+          : result.error || 'Check the DSH installation and launch settings.';
+      }
+    } catch {
+      status.dataset.state = 'failed';
+      status.textContent = runtimeZh ? '运行环境检测不可用' : 'Runtime check unavailable';
+      error.textContent = runtimeZh ? '请重启 Antigravity 后重试。' : 'Restart Antigravity and try again.';
+    } finally {
+      button.disabled = false;
+      button.textContent = runtimeZh ? '重新检测' : 'Check again';
+    }
+  }
+
   async function loadModels(refresh = false) {
     state.modelsLoading = true;
     if (!state.sessionModels) renderModelsTab();
@@ -5831,6 +5900,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
       renderModelConfig();
     } finally {
       state.modelsLoading = false;
+      renderRuntimeModels();
       renderModelsTab();
     }
   }
@@ -5970,6 +6040,7 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
           state.sessionModels = resp.data;
           state.modelCatalog = resp.data;
           state.modelError = '';
+          renderRuntimeModels();
           syncModelsDomInPlace();
           if (batch.saveAsGlobalDefault) {
             showToast(`已设为新会话默认模型池 (首选 ${resp.data.defaults?.modelKey || batch.defaultModelKey})`);
@@ -10958,6 +11029,18 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     renderHeaderAndTabs();
     if (state.activeTab === 'models') void loadModels(false);
   });
+  const runtimeButton = $('btn-runtime-check');
+  if (runtimeButton) {
+    if (runtimeZh) {
+      $('runtime-title').textContent = 'DSH 运行环境';
+      $('runtime-status').textContent = '尚未检测 SDK';
+      runtimeButton.textContent = '检测 SDK';
+    }
+    runtimeButton.title = runtimeZh
+      ? '使用侧边栏的环境检测本机 SDK，不向模型发送请求'
+      : 'Check the local SDK in the sidecar environment without sending a model request';
+    runtimeButton.addEventListener('click', checkRuntime);
+  }
   $('models-panel')?.addEventListener('input', (e) => {
     if (e.target?.id === 'm-search') {
       state.modelsSearch = e.target.value;

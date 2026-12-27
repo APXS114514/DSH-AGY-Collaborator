@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   appendTimelineEvents,
   clearSessionPlan,
@@ -16,6 +17,62 @@ import {
   upsertRunEntry,
 } from '@agy-dsh-collab/shared';
 import { createSidecarApi } from '../src/sidecar-handlers.js';
+
+describe('sidecar runtime diagnostics', () => {
+  const mockSdk = fileURLToPath(new URL('../../../scripts/mock-dsh-sdk-server.mjs', import.meta.url));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('launches an npm CLI with its SDK profile and reports the CLI release', async () => {
+    const pkg = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dsh-cli-'));
+    try {
+      fs.mkdirSync(path.join(pkg, 'lib'));
+      fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
+      fs.writeFileSync(path.join(pkg, 'lib', 'bin.js'), [
+        "if (process.argv[2] === '--version') console.log('0.3.0-rc.3');",
+        "else if (process.argv.slice(2).join(' ') === '--profile sdk') await import(" + JSON.stringify(pathToFileURL(mockSdk).href) + ");",
+        "else process.exitCode = 1;",
+      ].join('\n'));
+      vi.stubEnv('AGY_DSH_SDK_COMMAND', undefined);
+      vi.stubEnv('AGY_DSH_ROOT', pkg);
+      const api = createSidecarApi({ collabHome: pkg });
+      await expect(api.checkRuntime()).resolves.toEqual({ source: 'npm', ready: true, version: '0.3.0-rc.3' });
+    } finally {
+      fs.rmSync(pkg, { recursive: true, force: true });
+    }
+  });
+
+  it('shares an isolated SDK handshake without presenting the protocol version as a custom CLI version', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dsh-sc-probe-'));
+    try {
+      vi.stubEnv('DSH_HOME', home);
+      vi.stubEnv('AGY_DSH_SDK_COMMAND', JSON.stringify([process.execPath, mockSdk]));
+      const api = createSidecarApi({ collabHome: home });
+      const check = api.checkRuntime();
+      expect(api.checkRuntime()).toBe(check);
+      await expect(check).resolves.toEqual({ source: 'custom', ready: true });
+      expect(fs.readdirSync(home)).toEqual([]);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a failed SDK launch without exposing the configured command and allows a retry', async () => {
+    const missing = fileURLToPath(new URL('./missing-runtime-sentinel', import.meta.url));
+    vi.stubEnv('AGY_DSH_SDK_COMMAND', JSON.stringify([missing]));
+    const api = createSidecarApi();
+    const check = api.checkRuntime();
+    const result = await check;
+    expect(result).toMatchObject({ ready: false, errorCode: 'launch_failed', error: expect.any(String) });
+    expect(JSON.stringify(result)).not.toContain('missing-runtime-sentinel');
+    const retry = api.checkRuntime();
+    expect(retry).not.toBe(check);
+    await expect(retry).resolves.toEqual(result);
+    vi.stubEnv('AGY_DSH_SDK_COMMAND', '[]');
+    await expect(api.checkRuntime()).resolves.toMatchObject({ source: 'custom', ready: false, errorCode: 'invalid_command' });
+  });
+});
 
 describe('createSidecarApi', () => {
   let collabHome: string;

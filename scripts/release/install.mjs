@@ -16,6 +16,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveDshRuntime } from '../../packages/shared/dist/dsh-runtime.js';
+import { installAgyFiles } from '../agy-install-utils.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -40,7 +42,6 @@ const profileDir = path.join(dshHome, 'profiles', profileName);
 const boardDest = path.join(dshHome, 'plugins-local', 'dsh-agy-collab-board');
 const BOARD_PKG = 'dsh-agy-collab-board';
 
-const AGY_ENTRIES = ['plugin.json', 'mcp_config.json', 'assets', 'skills', 'agents', 'rules', 'sidecars', 'dist'];
 const log = (msg) => console.log(`[agy-dsh-collab] ${msg}`);
 const warn = (msg) => console.warn(`[agy-dsh-collab] WARN: ${msg}`);
 const fail = (msg) => {
@@ -68,26 +69,13 @@ function preflight() {
   if (doAgy && !fs.existsSync(path.join(home, '.gemini'))) {
     warn(`${path.join(home, '.gemini')} not found - is Google Antigravity installed and launched at least once?`);
   }
-  const dsh = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['dsh'], { encoding: 'utf8' });
-  if (dsh.status !== 0) {
-    warn('`dsh` (DeepSeek Harness CLI) was not found on PATH. Install it first: npm i -g @deepseek-ai/dsh (or set AGY_DSH_ROOT).');
-  }
 }
 
-function installAgyPlugin() {
+async function installAgyPlugin() {
   const src = path.join(here, 'plugin', 'agy-dsh-collab');
-  for (const entry of AGY_ENTRIES) {
-    if (!fs.existsSync(path.join(src, entry))) fail(`package is incomplete, missing plugin/agy-dsh-collab/${entry}`);
-  }
-  act(`install Antigravity plugin -> ${agyDir}`, () => {
-    fs.mkdirSync(agyDir, { recursive: true });
-    for (const entry of AGY_ENTRIES) {
-      const from = path.join(src, entry);
-      const to = path.join(agyDir, entry);
-      if (fs.statSync(from).isDirectory()) rmWithRetry(to);
-      fs.cpSync(from, to, { recursive: true, force: true });
-    }
-  });
+  await installAgyFiles(src, agyDir, { dryRun, skipVerify: flag('skip-verify'), removeDir: rmWithRetry });
+  log(`${dryRun ? '(dry-run) ' : ''}install Antigravity plugin -> ${agyDir}`);
+  if (dryRun) return;
   log('Antigravity: reopen the Customizations page (or restart Antigravity) - "DSH Collab Executor" should appear, enabled.');
 }
 
@@ -122,11 +110,14 @@ function runPnpmInstall() {
 
 function verifyDshConfig() {
   if (flag('skip-verify')) return log('skipped `dsh --profile ... --dump-config` verification (--skip-verify)');
-  const res = spawnSync('dsh', ['--profile', profileName, '--dump-config'], {
+  const runtime = resolveDshRuntime({ profile: profileName });
+  const res = spawnSync(runtime.command, [...runtime.args, '--dump-config'], {
     encoding: 'utf8',
-    shell: true,
+    env: { ...process.env, ...runtime.env, DSH_HOME: dshHome },
+    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
+  if (res.error) throw res.error;
   if (res.status !== 0) throw new Error(`dsh --profile ${profileName} --dump-config exited with ${res.status}`);
   if ((res.stderr ?? '').trim()) throw new Error(`dsh reported warnings:\n${res.stderr.trim().slice(0, 1500)}`);
   if (!(res.stdout ?? '').includes('agy-collab-board')) throw new Error('dump-config does not list the agy-collab-board plugin');
@@ -203,7 +194,7 @@ if (uninstall) {
   if (doAgy) uninstallAgyPlugin();
   if (doBoard) uninstallBoardPlugin();
 } else {
-  if (doAgy) installAgyPlugin();
+  if (doAgy) await installAgyPlugin();
   if (doBoard) installBoardPlugin();
 }
 log(dryRun ? 'dry-run finished, nothing was changed.' : 'done.');

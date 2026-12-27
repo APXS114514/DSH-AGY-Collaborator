@@ -5,6 +5,7 @@ import {
   STANDARD_REASONING_EFFORTS,
   backfillEditEventStats,
   deleteRuns,
+  diagnoseDshRuntime,
   evaluateSessionLockState,
   getBoardsDirSignature,
   getCollabChangeBus,
@@ -137,6 +138,7 @@ function flattenMembersAndTasks(runs: RunIndexEntry[]) {
 export function createSidecarApi(options: { collabHome?: string; userDshHome?: string; appDataDirs?: string[] } = {}) {
   const { collabHome, userDshHome, appDataDirs } = options;
   const resolver = new ConversationResolver({ appDataDirs });
+  let runtimeCheck: ReturnType<typeof diagnoseDshRuntime> | undefined;
 
   const listRunsSnapshot = (query: Record<string, unknown> = {}) => {
       healStaleRunsSync(collabHome);
@@ -432,6 +434,13 @@ export function createSidecarApi(options: { collabHome?: string; userDshHome?: s
         notifyCollabChange(collabHome, 'runs');
       }
       return result;
+    },
+
+    checkRuntime() {
+      runtimeCheck ??= diagnoseDshRuntime().finally(() => {
+        runtimeCheck = undefined;
+      });
+      return runtimeCheck;
     },
 
     async getModelsSnapshot(query: Record<string, unknown> = {}) {

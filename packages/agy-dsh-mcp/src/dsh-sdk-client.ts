@@ -6,7 +6,8 @@ import readline from 'node:readline';
 import {
   DEEPSEEK_PROVIDER_ID,
   dumpYamlSafe,
-  locateDshBin,
+  resolveDshRuntime,
+  type DshRuntime,
   readHomeCredentialEnvValue,
   readSingleProviderInjectedEnv,
   sanitizeId,
@@ -176,32 +177,11 @@ export function ensureBoardMcpPatchFile(dshHomeDir: string, opts: BoardMcpPatchO
 export function resolveDshLaunchCommand(
   override?: string[],
   patchPaths?: string[],
-): { command: string; args: string[] } {
+): DshRuntime {
   if (override && override.length > 0) {
-    return { command: override[0]!, args: override.slice(1) };
+    return { source: 'custom', command: override[0]!, args: override.slice(1), env: {} };
   }
-  const patchArgs: string[] = [];
-  for (const p of patchPaths ?? []) {
-    if (p) patchArgs.push('--patch', p);
-  }
-  const envOverride = process.env.AGY_DSH_SDK_COMMAND?.trim();
-  if (envOverride) {
-    if (envOverride.startsWith('[')) {
-      const parsed = JSON.parse(envOverride) as string[];
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return { command: parsed[0]!, args: [...parsed.slice(1), ...patchArgs] };
-      }
-    }
-    return { command: envOverride, args: patchArgs };
-  }
-  const dshBin = locateDshBin();
-  if (dshBin) {
-    return { command: process.execPath, args: [dshBin, '--profile', 'sdk', ...patchArgs] };
-  }
-  return {
-    command: process.platform === 'win32' ? 'dsh.cmd' : 'dsh',
-    args: ['--profile', 'sdk', ...patchArgs],
-  };
+  return resolveDshRuntime({ patchPaths });
 }
 
 /**
@@ -309,6 +289,7 @@ export class DshSdkClient {
   private pending = new Map<string, PendingRpc>();
   private closed = false;
   private exited = false;
+  private shutdownPromise?: Promise<void>;
   private exitPromise: Promise<void> = Promise.resolve();
   private resolveExit?: () => void;
 
@@ -318,7 +299,7 @@ export class DshSdkClient {
     if (this.child) return;
     fs.mkdirSync(this.options.dshHomeDir, { recursive: true });
 
-    const { command, args } = resolveDshLaunchCommand(
+    const { command, args, env } = resolveDshLaunchCommand(
       this.options.commandOverride,
       this.options.patchPaths,
     );
@@ -334,13 +315,19 @@ export class DshSdkClient {
 
     const child = spawn(command, args, {
       cwd: this.options.cwd,
-      env: childEnv,
+      env: { ...childEnv, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
     this.child = child;
     this.exitPromise = new Promise<void>((resolve) => {
       this.resolveExit = resolve;
+    });
+
+    // Windows can report a broken pipe before the process exit event arrives.
+    child.stdin.on('error', (err) => {
+      this.rejectAllPending(err);
+      this.forceClose();
     });
 
     child.stderr.setEncoding('utf8');
@@ -466,6 +453,9 @@ export class DshSdkClient {
   }
 
   request<T = unknown>(method: string, params: Record<string, unknown>, timeoutMs = 0): Promise<T> {
+    if (this.shutdownPromise || this.closed || this.exited) {
+      return Promise.reject(new Error('DshSdkClient transport is closed'));
+    }
     this.start();
     const id = `req_${randomUUID().replaceAll('-', '')}`;
     return new Promise<T>((resolve, reject) => {
@@ -521,7 +511,12 @@ export class DshSdkClient {
     return this.request('session/wait', { sessionId });
   }
 
-  async shutdown(timeoutMs = 5000): Promise<void> {
+  shutdown(timeoutMs = 5000): Promise<void> {
+    // The board watcher and the task owner can finish the same worker concurrently.
+    return this.shutdownPromise ??= this.closeTransport(timeoutMs);
+  }
+
+  private async closeTransport(timeoutMs: number): Promise<void> {
     if (!this.closed) {
       try {
         if (this.child && !this.exited) {

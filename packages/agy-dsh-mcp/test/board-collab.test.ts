@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   postBoardMessage,
+  readBoardMessages,
   readBoardRoster,
 } from '@agy-dsh-collab/shared';
 import { formatStatusCard, formatWaitAnyCard, TaskManager } from '../src/task-manager.js';
@@ -87,6 +90,52 @@ describe('Cross-engine 0-token Shared Message Board & Upward Help', () => {
     expect(wakeEvents).toHaveLength(1);
     expect(readBoardRoster('b-wake', collabHome).members['coder-1']?.deliveredSeq).toBe(msg.seq);
   });
+
+  it.each([0, 1])('delivers only unread directives after worker board_read since=%i, ignoring report citations', async (since) => {
+    const boardId = 'read-while-running';
+    const run = await manager.dispatch({ prompt: 'Run check', cwd: workspaceDir, name: 'worker-b', boardId });
+    expect(run.status).toBe('WAITING_APPROVAL');
+    const peer = { boardId, author: 'worker-a', authorKind: 'dsh' as const };
+    postBoardMessage({ ...peer, kind: 'handoff', body: '@worker-b unread directive no-escalate' }, collabHome);
+    postBoardMessage({ ...peer, body: '@worker-b SALES_RESULT no-escalate' }, collabHome);
+    postBoardMessage({ ...peer, body: '@worker-b data update no-escalate' }, collabHome);
+    await manager.notifyBoardUpdated(boardId);
+    const wakes = () => manager.getTimeline(run.taskId).events.filter((ev) => ev.kind === 'status' && ev.title.includes('Board #'));
+    expect(wakes()).toHaveLength(0);
+    expect(readBoardMessages(boardId, { forMember: 'worker-b' }, collabHome)).toHaveLength(3);
+    expect(readBoardRoster(boardId, collabHome).members['worker-b']?.readSeqs).toBeUndefined();
+
+    const client = new Client({ name: 'board-reader', version: '1.0.0' });
+    try {
+      await client.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [path.resolve(__dirname, '../dist/mcp-server.mjs'), '--board-mcp', '--collab-home', collabHome,
+          '--board-id', boardId, '--author', 'worker-b', '--task-id', run.taskId],
+      }));
+      const expectedReads = since === 0 ? [1, 2, 3] : [2, 3];
+      const result = await client.callTool({ name: 'board_read', arguments: { since } });
+      expect(result.structuredContent).toMatchObject({ messages: expectedReads.map((seq) => ({ seq })) });
+      await client.callTool({ name: 'board_read', arguments: { since } });
+      expect(readBoardRoster(boardId, collabHome).members['worker-b']?.readSeqs).toEqual(expectedReads);
+    } finally {
+      await client.close();
+    }
+    const done = await manager.decideApproval({
+      taskId: run.taskId, requestId: run.pendingApproval!.requestId, outcome: 'allowed-once', maxWaitMs: 8000,
+    });
+    expect(done.status).toBe('COMPLETED');
+    const expectedWakes = since === 0 ? [] : [expect.stringContaining('Board #1 ')];
+    expect(wakes().map((ev) => ev.title)).toEqual(expectedWakes);
+    expect(manager.getTimeline(run.taskId).events.filter((ev) => ev.kind === 'prompt')).toHaveLength(expectedWakes.length);
+    if (since === 1) expect(done.summary).toContain('Board #1 ');
+    const member = readBoardRoster(boardId, collabHome).members['worker-b'];
+    expect(member?.deliveredSeq).toBe(3);
+    expect(member?.readSeqs).toBeUndefined();
+    postBoardMessage({ ...peer, kind: 'report', body: '@boss FINANCE_RESULT based on @worker-b #2' }, collabHome);
+    await manager.notifyBoardUpdated(boardId);
+    expect(readBoardRoster(boardId, collabHome).members['worker-b']?.status).toBe('completed');
+    expect(wakes()).toHaveLength(expectedWakes.length);
+  }, 15000);
 
   it('transitions run to NEEDS_ASSISTANCE on [NEED_HELP] upward boundary and resumes via sendMessage', async () => {
     const run = await manager.dispatch({

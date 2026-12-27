@@ -597,6 +597,24 @@ code {
 }
 
 /* Session Models Pool Tab */
+.runtime-check {
+  margin-bottom: 12px; padding: 8px 12px 10px; overflow-wrap: anywhere;
+  border: 1px solid var(--sw-line); border-radius: var(--r-lg); background: var(--sw-card);
+  color: var(--sw-fg-muted); font-size: var(--text-xs); line-height: 1.6;
+}
+.runtime-head {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px;
+  margin-bottom: 3px; color: var(--sw-fg); font-size: var(--text-sm);
+}
+.runtime-head .ghost-btn { color: var(--sw-primary); background: var(--g-active-bg); }
+.runtime-head .ghost-btn:hover:not(:disabled) { background: var(--sw-press); }
+#runtime-status::before {
+  content: ''; display: inline-block; width: 7px; height: 7px;
+  border-radius: 50%; margin-right: 6px; vertical-align: 1px; background: var(--sw-fg-faint);
+}
+#runtime-status[data-state="checking"]::before { background: var(--sw-primary); }
+#runtime-status[data-state="ready"]::before { background: var(--g-running); }
+#runtime-status[data-state="failed"]::before { background: var(--sw-error); }
 .models-panel { display: flex; flex-direction: column; gap: 12px; }
 .models-lock-banner {
   display: flex; align-items: center; gap: 8px;

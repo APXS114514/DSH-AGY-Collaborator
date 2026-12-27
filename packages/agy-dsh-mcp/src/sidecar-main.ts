@@ -41,6 +41,7 @@ app.api('/api/timeline', async (data) => api.waitTimelineSnapshot(data), 'GET');
 app.api('/api/event', (data) => api.getEventDetail(data), 'GET');
 app.api('/api/diff', async (data) => api.getDiff(data), 'GET');
 app.api('/api/delete', async (data) => api.deleteRuns(data));
+app.api('/api/runtime', () => api.checkRuntime(), 'POST');
 app.api('/api/models', async (data) => api.getModelsSnapshot(data), 'GET');
 app.api('/api/defaults', async (data) => api.setModelDefaults(data));
 app.api(

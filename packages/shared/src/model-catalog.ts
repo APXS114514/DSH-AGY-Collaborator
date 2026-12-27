@@ -1251,6 +1251,9 @@ export const resolveDeepSeekSelection = resolveModelSelection;
 
 export interface FormatCatalogCardView {
   defaults: ModelCatalogSnapshot['defaults'];
+  rootConversationId?: string;
+  policySource?: string;
+  policy?: Pick<SessionModelPolicy, 'updatedAt'>;
   recommendedEfforts?: readonly ReasoningEffort[];
   source?: string;
   lockState?: { locked: boolean; activeCount: number; reason?: string };
@@ -1272,8 +1275,13 @@ export function formatModelCatalogCard(view: FormatCatalogCardView): string {
       : '';
   const lines: string[] = [
     `[DSH Models] default=${view.defaults.modelKey}${defEff}${summaryCounts}${lockStr}`,
-    `recommended thinking effort: ${(view.recommendedEfforts ?? RECOMMENDED_REASONING_EFFORTS).join(' / ')}`,
   ];
+  if (view.policySource) {
+    const scope = view.rootConversationId ? 'session' : 'global';
+    const updatedAt = view.policySource !== 'builtin-default' && view.policy?.updatedAt;
+    lines.push(`scope=${scope} | policySource=${view.policySource}${updatedAt ? ` | policyUpdatedAt=${updatedAt}` : ''}`);
+  }
+  lines.push(`recommended thinking effort: ${(view.recommendedEfforts ?? RECOMMENDED_REASONING_EFFORTS).join(' / ')}`);
   for (const m of view.models) {
     const ctxK = Math.round(m.contextWindow / 1024);
     const outK = Math.round(m.defaultMaxTokens / 1000);

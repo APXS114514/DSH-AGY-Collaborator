@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import manifest from '../package.json' with { type: 'json' };
 import {
   STANDARD_REASONING_EFFORTS,
   clearSessionPlan,
@@ -381,8 +382,16 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
   const changeBus = getCollabChangeBus(options.collabHome);
 
   const server = new Server(
-    { name: 'agy-dsh-collab', version: '2.9.6' },
-    { capabilities: { tools: {}, resources: {} } },
+    { name: 'agy-dsh-collab', version: manifest.version },
+    {
+      capabilities: { tools: {}, resources: {} },
+      instructions: [
+        'Use dsh_list_models with the root conversation ID to check the enabled session pool before dsh_dispatch.',
+        'Preserve the requested permission mode. Use dsh_wait and dsh_send_message to monitor and resume existing tasks.',
+        'For swarms, share a boardId. Use report for informational updates and handoff with @name for action.',
+        'Resolve NEEDS_ASSISTANCE before declaring completion. Never escalate permissions without explicit user approval.',
+      ].join(' '),
+    },
   );
 
   const normalizeCwdKey = (cwd: string): string =>
@@ -706,7 +715,7 @@ export function createCollabMcpServer(options: CreateCollabMcpServerOptions = {}
       {
         name: 'dsh_board_post',
         description:
-          'Post a concise message, coordination directive, or handoff to the 0-token local Shared Message Board. Mentioning @<dshMember> or @all auto-wakes the target DSH worker.',
+          'Post to the local shared board. Use report for informational updates. Use post or handoff with @name for action. Busy workers receive unread directives after their current turn.',
         inputSchema: {
           type: 'object',
           required: ['boardId', 'author', 'body'],

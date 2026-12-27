@@ -75,35 +75,25 @@ function readHomeDeepSeekKey() {
   return undefined;
 }
 
-let dshBinPath;
-if (!useMock) {
-  try {
-    const { locateDshBin } = await import('../packages/shared/dist/dsh-locate.js');
-    dshBinPath = locateDshBin();
-  } catch {
-    dshBinPath = undefined;
-  }
-}
-const fallbackDshCmd = process.platform === 'win32' ? 'dsh.cmd' : 'dsh';
-const childCmd = useMock ? process.execPath : dshBinPath && fs.existsSync(dshBinPath) ? process.execPath : fallbackDshCmd;
-const childArgs = useMock
-  ? [path.join(repoRoot, 'scripts', 'mock-dsh-sdk-server.mjs')]
-  : dshBinPath && fs.existsSync(dshBinPath)
-    ? [dshBinPath, '--profile', 'sdk']
-    : ['--profile', 'sdk'];
+const runtime = useMock
+  ? { source: 'mock', command: process.execPath, args: [path.join(repoRoot, 'scripts', 'mock-dsh-sdk-server.mjs')] }
+  : (await import('../packages/shared/dist/dsh-runtime.js')).resolveDshRuntime();
+console.log(`[smoke] runtime: ${runtime.source}`);
 
 const childEnv = {
   ...process.env,
+  ...runtime.env,
   DSH_HOME: dshHome,
 };
-if (!useMock) {
+if (!useMock && !handshakeOnly) {
   const key = readHomeDeepSeekKey();
   if (key) childEnv.DEEPSEEK_API_KEY = key;
 }
 
-const child = spawn(childCmd, childArgs, {
+const child = spawn(runtime.command, runtime.args, {
   cwd: repoRoot,
   env: childEnv,
+  windowsHide: true,
   stdio: ['pipe', 'pipe', 'pipe'],
 });
 

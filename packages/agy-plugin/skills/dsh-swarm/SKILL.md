@@ -48,12 +48,12 @@ All three UIs (`dsh_board`, `agy-dsh-app-ui`, `dsh-collab-board`) render pixel w
 1. **Partition work**: split into disjoint file write scopes for `workspace: "inherit"`, or plan parallel isolated branches with `workspace: "worktree"` on Git repositories. Include an optional DSH verifier slice for independent review/testing.
 2. **Write the zero-token plan**: call `dsh_plan_swarm({ conversationId, title, goal: { title, line }, tasks, threads, boardId, supervisorName: "dsh-supervisor" })`. This writes `<AGY_DSH_COLLAB_HOME>/sessions/<rootConversationId>/plan.json` with **zero extra LLM tokens** and feeds the `dsh_board` **Overview** tab (alongside `Graph` and `Board`).
 3. **Launch exactly one lightweight native supervisor** via `invoke_subagent` with **mandatory `Model: "flash"`**:
-   - Prefer `TypeName: "dsh-supervisor"` when the agent definition is available with MCP access.
-   - Otherwise register it first:
+   - Prefer the bundled `TypeName: "dsh-supervisor"`. It inherits the plugin's MCP server via `inheritMcp: true`. The native tool allowlist covers file reads and parent communication.
+   - Only if the bundled type is absent and the host supports dynamic definitions, register it first:
      `define_subagent({ Name: "dsh-supervisor", Description: "Lightweight Flash background supervisor for DSH Swarm workers", SystemPrompt: <contents matching agents/dsh-supervisor.md>, EnableMCPTools: true, EnableWriteTools: false, EnableSubagentTools: false })`
      then `invoke_subagent({ TypeName: "dsh-supervisor", Role: "DSH Swarm Supervisor", Model: "flash", Prompt: ... })`.
-   - Fallback: `invoke_subagent({ TypeName: "self", Role: "DSH Swarm Supervisor", Model: "flash", Prompt: ... })`.
-   - Pass `rootConversationId`, `cwd`, `boardId`, worker slices, acceptance criteria, and the Tier-3 redlines **verbatim** in the supervisor prompt.
+   - Pass `rootConversationId`, `cwd`, `boardId`, permission limits, worker slices, acceptance criteria, and the Tier-3 redlines **verbatim** in the supervisor prompt.
+   - On a confirmed agent construction failure or a pre-dispatch `[MCP_UNAVAILABLE]` reply, first confirm the Boss has DSH MCP access and no worker was started on this board. If so, use `invoke_subagent({ TypeName: "self", Role: "DSH Swarm Supervisor", Model: "flash", Prompt: ... })` once, passing the full supervisor instructions and the same brief. Restrict it to DSH coordination, file reads and parent communication. Never use fallback to bypass a denial, retry a timed-out dispatch or duplicate workers. If the fallback lacks MCP access, report the blocker and stop.
 4. **Stay non-blocking**: output the clickable side-pane pill `[Open DSH Collab](sidecar://agy-dsh-collab/dsh_board/)` and **end the Turn immediately**. Do not poll or wait; the main session stays completely free.
 
 ## Phase 2 — Reactive Wakeup on `[NEEDS_DECISION]`
